@@ -60,6 +60,15 @@ tbody tr.node { cursor: pointer; }
 tbody tr.node:hover { background: var(--hover); }
 tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inset 3px 0 0 var(--nc); }
 .namebtn { font: inherit; font-weight: 650; color: var(--ink); background: none; border: 0; padding: 0; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+th .sortbtn { font: inherit; font-weight: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; white-space: nowrap; }
+th .sortbtn:hover, th[aria-sort] .sortbtn { color: var(--ink); }
+th .arrow { display: inline-block; width: 1em; font-size: 10px; }
+.grip { width: 22px; padding-right: 0; }
+.gripbtn { font: inherit; color: var(--ink2); background: none; border: 0; padding: 2px 0; cursor: grab; line-height: 1; letter-spacing: -2px; }
+.gripbtn:hover { color: var(--ink); }
+tbody tr.node.dragging { opacity: .4; }
+tbody tr.node.drop-before td { box-shadow: inset 0 2px 0 var(--s1); }
+tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--nc); flex: none; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
 .pill i { font-style: normal; width: 14px; height: 14px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; line-height: 1; }
@@ -121,7 +130,7 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
   <div class="note" id="note" hidden role="status"></div>
 
   <section class="card" aria-labelledby="h-nodes">
-    <header><h2 id="h-nodes">Ноды</h2><span class="muted">под значением — мин … макс за выбранный период · нажмите на строку, чтобы открыть подробности</span></header>
+    <header><h2 id="h-nodes">Ноды</h2><span class="muted">под значением — мин … макс за выбранный период · нажмите на строку, чтобы открыть подробности · клик по заголовку столбца — сортировка, «⋮⋮» слева — перетащить строку (свой порядок)</span></header>
     <div class="scroll"><table id="nodeTable"></table></div>
   </section>
 
@@ -211,11 +220,77 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
   }
 
   var STATUS = { ok: ['✓', 'в сети'], stale: ['!', 'давно не слышно'], down: ['✕', 'нет связи'], 'new': ['…', 'ждём первого опроса'] };
+  var STATUS_RANK = { ok: 0, stale: 1, down: 2, 'new': 3 };
+
+  /* Порядок нод в списке: либо свой (перетаскиванием; id нод хранятся в localStorage), либо сортировка по столбцу.
+     Индекс i в D.nodes остаётся «настоящим» — по нему цвета, выбор и скрытие на сравнении, порядок строк его не меняет. */
+  var SORT = { key: 'custom', dir: 1 }, ORDER = [];
+  function lsGet(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* приватный режим — порядок живёт до перезагрузки */ } }
+  (function () {
+    var s = lsGet('tele.sort'), o = lsGet('tele.order');
+    if (s && typeof s.key === 'string' && (s.dir === 1 || s.dir === -1)) SORT = s;
+    if (Array.isArray(o)) ORDER = o;
+  })();
+  var COLS = [
+    { key: 'name', label: 'Нода' }, { key: 'status', label: 'Состояние' }, { key: 'batt_v', label: 'Батарея, 7 д' },
+    { key: 'temp_c', label: 'Темп.', r: 1 }, { key: 'noise_floor', label: 'Шум', r: 1 }, { key: 'uptime_s', label: 'Аптайм', r: 1 },
+    { key: 'success7d', label: 'Опросов удалось, 7 д', r: 1 }, { key: 'last_ok', label: 'Последний ответ' }
+  ];
+  function sortVal(n, key) {
+    if (key === 'name') return n.name.toLowerCase();
+    if (key === 'status') return STATUS_RANK[n.status];
+    if (key === 'success7d' || key === 'last_ok') return n[key];
+    return n.latest[key];
+  }
+  function customIdx() {
+    var pos = function (i) { var p = ORDER.indexOf(D.nodes[i].id); return p < 0 ? 1e9 + i : p; };
+    return D.nodes.map(function (n, i) { return i; }).sort(function (a, b) { return pos(a) - pos(b); });
+  }
+  function viewOrder() {
+    if (SORT.key === 'custom' || !COLS.some(function (c) { return c.key === SORT.key; })) return customIdx();
+    return D.nodes.map(function (n, i) { return i; }).sort(function (a, b) {
+      var x = sortVal(D.nodes[a], SORT.key), y = sortVal(D.nodes[b], SORT.key);
+      if (x == null || y == null) { if (x == null && y == null) return a - b; return x == null ? 1 : -1; }   // пустые всегда в конце
+      var c = typeof x === 'string' ? x.localeCompare(y, 'ru') : x - y;
+      return c ? c * SORT.dir : a - b;
+    });
+  }
+  function setCustomOrder(idxs) {
+    ORDER = idxs.map(function (i) { return D.nodes[i].id; }); SORT = { key: 'custom', dir: 1 };
+    lsSet('tele.order', ORDER); lsSet('tele.sort', SORT);
+  }
+  function clickSort(key) {
+    if (SORT.key !== key) SORT = { key: key, dir: 1 };
+    else if (SORT.dir === 1) SORT = { key: key, dir: -1 };
+    else SORT = { key: 'custom', dir: 1 };
+    lsSet('tele.sort', SORT); renderTable();
+  }
+  /* перенос ноды i на место рядом с нодой j (after — после неё); порядок берётся из того, что сейчас на экране */
+  function moveNode(i, j, after) {
+    if (i === j) return;
+    var idxs = viewOrder().filter(function (x) { return x !== i; });
+    idxs.splice(idxs.indexOf(j) + (after ? 1 : 0), 0, i);
+    setCustomOrder(idxs); renderTable(); renderCompare();
+  }
+  function moveBy(i, d) {
+    var idxs = viewOrder(), p = idxs.indexOf(i), q = p + d;
+    if (q < 0 || q >= idxs.length) return;
+    idxs.splice(p, 1); idxs.splice(q, 0, i);
+    setCustomOrder(idxs); renderTable(); renderCompare();
+    var b = document.querySelector('.gripbtn[data-grip="' + i + '"]'); if (b) b.focus();
+  }
+
   function renderTable() {
-    var h = '<thead><tr><th>Нода</th><th>Состояние</th><th>Батарея, 7 д</th><th class="r">Темп.</th><th class="r">Шум</th><th class="r">Аптайм</th><th class="r">Опросов удалось, 7 д</th><th>Последний ответ</th></tr></thead><tbody>';
-    D.nodes.forEach(function (n, i) {
+    var h = '<thead><tr><th class="grip"></th>' + COLS.map(function (c) {
+      var on = SORT.key === c.key;
+      return '<th' + (c.r ? ' class="r"' : '') + (on ? ' aria-sort="' + (SORT.dir === 1 ? 'ascending' : 'descending') + '"' : '') + '><button class="sortbtn" data-sort="' + c.key + '" title="Сортировать; третье нажатие — вернуть свой порядок"><span class="arrow">' + (on ? (SORT.dir === 1 ? '▲' : '▼') : '') + '</span>' + c.label + '</button></th>';
+    }).join('') + '</tr></thead><tbody>';
+    viewOrder().forEach(function (i) {
+      var n = D.nodes[i];
       var s = STATUS[n.status], v = n.latest.batt_v;
       h += '<tr class="node" data-i="' + i + '" aria-selected="' + (i === selected) + '" style="--nc:' + COLORS[i % COLORS.length] + '">' +
+        '<td class="grip"><span class="gripbtn" role="button" tabindex="0" data-grip="' + i + '" draggable="true" title="Перетащите, чтобы поменять порядок (или стрелки вверх/вниз)" aria-label="Переместить ' + esc(n.name) + '">⋮⋮</span></td>' +
         '<td><button class="namebtn" data-i="' + i + '"><span class="dot"></span>' + esc(n.name) + '</button><div class="muted" style="font-size:12px;margin-left:18px">' + esc(ROLE[n.role] || '') + '</div></td>' +
         '<td><span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span></td>' +
         '<td><span class="cellv"><span class="num" style="min-width:5.4em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + mmLine(n, 'batt_v') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
@@ -381,7 +456,8 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
     if (!D.nodes.length) { card.hidden = true; return; }
     card.hidden = false;
     var hid = hidden[cmpMetric];
-    $('cmpLegend').innerHTML = D.nodes.map(function (n, i) {
+    $('cmpLegend').innerHTML = viewOrder().map(function (i) {
+      var n = D.nodes[i];
       return '<button class="chip" data-i="' + i + '" aria-pressed="' + !hid[i] + '" style="--nc:' + COLORS[i % COLORS.length] + '"><span class="dot"></span>' + esc(n.name) + '</button>';
     }).join('');
     var M = META[cmpMetric];
@@ -436,9 +512,47 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
       renderCompare();
     } else if (t.classList.contains('chip')) {
       var i = +t.getAttribute('data-i'); hidden[cmpMetric][i] = !hidden[cmpMetric][i]; renderCompare();
+    } else if (t.hasAttribute('data-sort')) {
+      clickSort(t.getAttribute('data-sort'));
     } else if (t.hasAttribute('data-i')) {
       selected = +t.getAttribute('data-i'); renderTable(); renderDetail();
     }
+  });
+
+  /* перетаскивание строк за «⋮⋮»; клавиатура — стрелки вверх/вниз на ручке */
+  var dragI = null;
+  function clearDrop() { document.querySelectorAll('#nodeTable .drop-before, #nodeTable .drop-after, #nodeTable .dragging').forEach(function (r) { r.classList.remove('drop-before', 'drop-after', 'dragging'); }); }
+  var tbl = $('nodeTable');
+  tbl.addEventListener('dragstart', function (e) {
+    var g = e.target.closest && e.target.closest('.gripbtn');
+    if (!g) { e.preventDefault(); return; }
+    dragI = +g.getAttribute('data-grip');
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', String(dragI)); } catch (err) { /* IE/старые */ }
+    var row = g.closest('tr'); row.classList.add('dragging');
+    if (e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(row, 20, 16);
+  });
+  tbl.addEventListener('dragover', function (e) {
+    var row = e.target.closest && e.target.closest('tr.node');
+    if (dragI == null || !row) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+    var r = row.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2;
+    tbl.querySelectorAll('.drop-before, .drop-after').forEach(function (x) { x.classList.remove('drop-before', 'drop-after'); });
+    if (+row.getAttribute('data-i') !== dragI) row.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  tbl.addEventListener('drop', function (e) {
+    var row = e.target.closest && e.target.closest('tr.node');
+    if (dragI == null || !row) return;
+    e.preventDefault();
+    var r = row.getBoundingClientRect(), i = dragI;
+    dragI = null; clearDrop();
+    moveNode(i, +row.getAttribute('data-i'), e.clientY > r.top + r.height / 2);
+  });
+  tbl.addEventListener('dragend', function () { dragI = null; clearDrop(); });
+  tbl.addEventListener('keydown', function (e) {
+    var g = e.target.closest && e.target.closest('.gripbtn');
+    if (!g || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    e.preventDefault(); moveBy(+g.getAttribute('data-grip'), e.key === 'ArrowUp' ? -1 : 1);
   });
   var rt;
   window.addEventListener('resize', function () { clearTimeout(rt); rt = setTimeout(function () { drawDetailCharts(); if (D) renderCompare(); }, 120); });
