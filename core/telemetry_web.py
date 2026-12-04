@@ -108,9 +108,12 @@ def build_payload(db_path: str, range_key: str, interval: int, tz: int) -> dict:
                            (nid, now - 7 * 86400)).fetchone()
             last_poll = db.execute("SELECT path_hex, path_len, ok, error FROM poll WHERE node_id = ? ORDER BY ts DESC LIMIT 1",
                                    (nid,)).fetchone()
-            latest = {r["metric"]: r["value"] for r in db.execute(
-                "SELECT metric, value FROM reading r WHERE node_id = ? AND ts = "
-                "(SELECT MAX(ts) FROM reading WHERE node_id = r.node_id AND metric = r.metric)", (nid,))}
+            latest, latest_ts = {}, {}
+            for r in db.execute(
+                    "SELECT metric, value, ts FROM reading r WHERE node_id = ? AND ts = "
+                    "(SELECT MAX(ts) FROM reading WHERE node_id = r.node_id AND metric = r.metric)", (nid,)):
+                latest[r["metric"]] = r["value"]
+                latest_ts[r["metric"]] = r["ts"]
             node = {
                 "id": nid, "name": n["name"], "role": n["role"],
                 "path": last_poll["path_hex"] if last_poll else None,
@@ -120,7 +123,7 @@ def build_payload(db_path: str, range_key: str, interval: int, tz: int) -> dict:
                 "status": _status(now - last_ok if last_ok else None, interval),
                 "polls7d": p["n"], "success7d": round(p["ok"] * 100 / p["n"], 1) if p["n"] else None,
                 "rtt_ms": round(p["rtt"]) if p["rtt"] else None,
-                "latest": latest, "stats": {}, "series": {},
+                "latest": latest, "latest_ts": latest_ts, "stats": {}, "series": {},
                 "spark": _series(db, nid, "batt_v", now - _SPARK_SECONDS, 0),
             }
             for m in GAUGES:

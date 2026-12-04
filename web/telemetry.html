@@ -78,6 +78,8 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
 .chart-card .now { font-size: 13px; color: var(--ink2); }
 .chart-card .now b { color: var(--ink); font-weight: 650; font-size: 16px; }
 .mm { display: block; font-size: 11px; line-height: 1.3; color: var(--ink2); white-space: nowrap; }
+.old { opacity: .65; }
+.stale { font-style: italic; }
 .mm2 { font-size: 12px; color: var(--ink2); margin-bottom: 4px; }
 .mm2 b { color: var(--ink); font-weight: 650; }
 .chart { position: relative; height: 190px; touch-action: pan-y; }
@@ -182,6 +184,16 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
     return s && s.vmin != null ? f(s.vmin, META[k].dec) + ' … ' + f(s.vmax, META[k].dec) : '';
   }
   function mmLine(n, k) { var t = mm(n, k); return t ? '<span class="mm" title="мин … макс за ' + RLABEL[range] + '">' + t + '</span>' : ''; }
+  /* Время измерения значения, если оно заметно старше последнего удачного опроса (метрика не пришла в части опросов); иначе 0 */
+  function staleTs(n, k) {
+    var t = n.latest_ts && n.latest_ts[k];
+    return n.last_ok && t && n.last_ok - t > INTERVAL * 1.5 ? t : 0;
+  }
+  function staleTag(n, k) {
+    var t = staleTs(n, k);
+    return t ? '<span class="mm stale" title="измерено ' + dhm(t) + '">измерено ' + ago(NOW - t) + '</span>' : '';
+  }
+  function oldCls(n, k) { return staleTs(n, k) ? ' old' : ''; }
   function intervalText() { return INTERVAL % 3600 === 0 ? (INTERVAL / 3600 === 1 ? 'час' : INTERVAL / 3600 + ' ч') : Math.round(INTERVAL / 60) + ' мин'; }
 
   function spark(pts, color) {
@@ -207,11 +219,11 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
         '<td><button class="namebtn" data-i="' + i + '"><span class="dot"></span>' + esc(n.name) + '</button><div class="muted" style="font-size:12px;margin-left:18px">' + esc(ROLE[n.role] || '') + '</div></td>' +
         '<td><span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span></td>' +
         '<td><span class="cellv"><span class="num" style="min-width:5.4em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + mmLine(n, 'batt_v') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
-        '<td class="r num">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + mmLine(n, 'temp_c') + '</td>' +
-        '<td class="r num">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + '</td>' +
-        '<td class="r num">' + (n.latest.uptime_s == null ? '—' : dur(n.latest.uptime_s)) + '</td>' +
+        '<td class="r num' + oldCls(n, 'temp_c') + '">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + mmLine(n, 'temp_c') + staleTag(n, 'temp_c') + '</td>' +
+        '<td class="r num' + oldCls(n, 'noise_floor') + '">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + staleTag(n, 'noise_floor') + '</td>' +
+        '<td class="r num' + oldCls(n, 'uptime_s') + '">' + (n.latest.uptime_s == null ? '—' : dur(n.latest.uptime_s)) + staleTag(n, 'uptime_s') + '</td>' +
         '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
-        '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) : 'ни разу') + '</td></tr>';
+        '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</td></tr>';
     });
     $('nodeTable').innerHTML = h + '</tbody>';
   }
@@ -330,7 +342,7 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
     var rows = ['batt_v', 'temp_c', 'noise_floor', 'last_snr', 'rx_pph'].map(function (k) {
       var x = n.stats[k] || {}, M = META[k], nowv = k === 'rx_pph' ? lastVal(n.series.rx_pph) : n.latest[k];
       var at = function (ts) { return ts ? ' <span class="muted">· ' + (range === '24h' ? hm(ts) : dhm(ts)) + '</span>' : ''; };
-      return '<tr><td>' + M.title + '</td><td class="r num"><b>' + f(nowv, M.dec) + '</b> <span class="muted">' + M.unit + '</span></td>' +
+      return '<tr><td>' + M.title + '</td><td class="r num' + (k === 'rx_pph' ? '' : oldCls(n, k)) + '"><b>' + f(nowv, M.dec) + '</b> <span class="muted">' + M.unit + '</span>' + (k === 'rx_pph' ? '' : staleTag(n, k)) + '</td>' +
         '<td class="r num">' + f(x.vmin, M.dec) + at(x.ts_min) + '</td><td class="r num">' + f(x.vavg, M.dec) + '</td><td class="r num">' + f(x.vmax, M.dec) + at(x.ts_max) + '</td></tr>';
     }).join('');
     var polls = n.polls.map(function (p) {
