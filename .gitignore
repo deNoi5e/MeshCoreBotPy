@@ -225,3 +225,5 @@ uvb76_last.txt
 fuel_cache.json
 bot_version_deployed.txt
 contacts_backup_*.json
+telemetry.db
+telemetry.db-*

@@ -1,0 +1,166 @@
+"""Веб-страница с телеметрией нод: читает базу, которую пишет core/telemetry.py.
+
+Отдельный процесс (`python telemetry_web.py`), не часть бота: падение страницы не
+трогает бота, и наоборот. Базу открывает только на чтение (`query_only`). Без
+авторизации — адрес для прослушивания задаёт `TELEMETRY_WEB_HOST`, на сервере
+это должен быть адрес в локальной сети.
+
+  GET /                 страница (web/telemetry.html)
+  GET /api/data?range=  24h | 7d | 30d | 90d — сводка по всем нодам, статистика и ряды за период, события
+"""
+
+import asyncio
+import logging
+import math
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from aiohttp import web
+
+logger = logging.getLogger(__name__)
+
+_HTML = Path(__file__).resolve().parent.parent / "web" / "telemetry.html"
+RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
+# Рядов длиннее недели укрупняем в корзины, чтобы на график уходило ~300–400 точек.
+_RAW_MAX_SECONDS = 7 * 86400
+_TARGET_POINTS = 400
+GAUGES = ["batt_v", "temp_c", "noise_floor", "last_snr"]
+_SPARK_SECONDS = 7 * 86400
+_EVENTS_LIMIT = 40
+
+_STATS_SQL = """
+SELECT MIN(value) AS vmin, MAX(value) AS vmax, AVG(value) AS vavg, COUNT(*) AS n,
+       (SELECT ts FROM reading WHERE node_id=:n AND metric=:m AND ts>=:since ORDER BY value ASC,  ts DESC LIMIT 1) AS ts_min,
+       (SELECT ts FROM reading WHERE node_id=:n AND metric=:m AND ts>=:since ORDER BY value DESC, ts DESC LIMIT 1) AS ts_max
+FROM reading WHERE node_id=:n AND metric=:m AND ts>=:since"""
+
+# Пакетов в час из счётчика: разность соседних значений; сброс при перезагрузке (разность < 0) пропускается.
+_RATE_SQL = """
+WITH d AS (
+  SELECT ts, value,
+         value - LAG(value) OVER (ORDER BY ts) AS dv,
+         ts    - LAG(ts)    OVER (ORDER BY ts) AS dt
+  FROM reading WHERE node_id = :n AND metric = :m AND ts >= :since - 86400)
+SELECT ts, dv * 3600.0 / dt AS pph FROM d WHERE dv >= 0 AND dt > 0 AND ts >= :since ORDER BY ts"""
+
+
+def parse_interval(raw: str, default: int) -> int:
+    """`30m`/`1h`/`2h` -> секунды; нечитаемое — значение по умолчанию."""
+    text = (raw or "").strip().lower()
+    units = {"m": 60, "h": 3600, "d": 86400}
+    try:
+        if text and text[-1] in units:
+            return int(text[:-1]) * units[text[-1]]
+        return int(text) * 3600
+    except ValueError:
+        return default
+
+
+def _series(db: sqlite3.Connection, node_id: int, metric: str, since: int, bucket: int) -> list[list]:
+    """[[ts, среднее, мин, макс], ...]; без корзин мин и макс равны значению."""
+    if bucket:
+        rows = db.execute("SELECT ts / :b * :b, AVG(value), MIN(value), MAX(value) FROM reading "
+                          "WHERE node_id = :n AND metric = :m AND ts >= :s GROUP BY ts / :b ORDER BY 1",
+                          {"b": bucket, "n": node_id, "m": metric, "s": since}).fetchall()
+    else:
+        rows = db.execute("SELECT ts, value, value, value FROM reading WHERE node_id = ? AND metric = ? AND ts >= ? "
+                          "ORDER BY ts", (node_id, metric, since)).fetchall()
+    return [[r[0], round(r[1], 3), round(r[2], 3), round(r[3], 3)] for r in rows]
+
+
+def _rate_series(rates: list, bucket: int) -> list[list]:
+    if not bucket:
+        return [[ts, round(v), round(v), round(v)] for ts, v in rates]
+    groups: dict[int, list[float]] = {}
+    for ts, v in rates:
+        groups.setdefault(ts // bucket * bucket, []).append(v)
+    return [[b, round(sum(v) / len(v)), round(min(v)), round(max(v))] for b, v in sorted(groups.items())]
+
+
+def _status(age: float | None, interval: int) -> str:
+    if age is None:
+        return "new"
+    if age <= 1.5 * interval + 300:
+        return "ok"
+    return "stale" if age <= 3 * interval + 300 else "down"
+
+
+def build_payload(db_path: str, range_key: str, interval: int, tz: int) -> dict:
+    now = int(time.time())
+    out = {"generated_at": now, "tz": tz, "interval_s": interval, "range": range_key, "nodes": [], "events": []}
+    if not os.path.exists(db_path):
+        return out
+    seconds = RANGES[range_key]
+    since = now - seconds
+    bucket = 0 if seconds <= _RAW_MAX_SECONDS else math.ceil(seconds / _TARGET_POINTS / 3600) * 3600
+    out["bucket_s"] = bucket
+
+    db = sqlite3.connect(db_path)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA query_only = ON")
+    try:
+        for n in db.execute("SELECT * FROM node WHERE enabled = 1 ORDER BY id").fetchall():
+            nid = n["id"]
+            last_ok = db.execute("SELECT MAX(ts) FROM poll WHERE node_id = ? AND ok = 1", (nid,)).fetchone()[0]
+            p = db.execute("SELECT COUNT(*) AS n, SUM(ok) AS ok, AVG(rtt_ms) AS rtt FROM poll WHERE node_id = ? AND ts > ?",
+                           (nid, now - 7 * 86400)).fetchone()
+            last_poll = db.execute("SELECT path_hex, path_len, ok, error FROM poll WHERE node_id = ? ORDER BY ts DESC LIMIT 1",
+                                   (nid,)).fetchone()
+            latest = {r["metric"]: r["value"] for r in db.execute(
+                "SELECT metric, value FROM reading r WHERE node_id = ? AND ts = "
+                "(SELECT MAX(ts) FROM reading WHERE node_id = r.node_id AND metric = r.metric)", (nid,))}
+            node = {
+                "id": nid, "name": n["name"], "role": n["role"],
+                "path": last_poll["path_hex"] if last_poll else None,
+                "hops": last_poll["path_len"] if last_poll else None,
+                "last_error": last_poll["error"] if last_poll and not last_poll["ok"] else None,
+                "last_ok": last_ok,
+                "status": _status(now - last_ok if last_ok else None, interval),
+                "polls7d": p["n"], "success7d": round(p["ok"] * 100 / p["n"], 1) if p["n"] else None,
+                "rtt_ms": round(p["rtt"]) if p["rtt"] else None,
+                "latest": latest, "stats": {}, "series": {},
+                "spark": _series(db, nid, "batt_v", now - _SPARK_SECONDS, 0),
+            }
+            for m in GAUGES:
+                s = db.execute(_STATS_SQL, {"n": nid, "m": m, "since": since}).fetchone()
+                if s["n"]:
+                    node["stats"][m] = {k: (round(s[k], 3) if isinstance(s[k], float) else s[k]) for k in s.keys()}
+                node["series"][m] = _series(db, nid, m, since, bucket)
+            rates = [(r["ts"], r["pph"]) for r in db.execute(_RATE_SQL, {"n": nid, "m": "nb_recv", "since": since})]
+            node["series"]["rx_pph"] = _rate_series(rates, bucket)
+            if rates:
+                vals = [v for _, v in rates]
+                node["stats"]["rx_pph"] = {"vmin": round(min(vals)), "vmax": round(max(vals)),
+                                           "vavg": round(sum(vals) / len(vals)), "n": len(vals)}
+            node["polls"] = [dict(r) for r in db.execute(
+                "SELECT ts, ok, rtt_ms, attempts, error FROM poll WHERE node_id = ? ORDER BY ts DESC LIMIT 8", (nid,))]
+            out["nodes"].append(node)
+        out["events"] = [dict(r) for r in db.execute(
+            "SELECT e.ts, n.name AS node, e.kind, e.detail FROM event e JOIN node n ON n.id = e.node_id "
+            "ORDER BY e.ts DESC, e.id DESC LIMIT ?", (_EVENTS_LIMIT,))]
+    finally:
+        db.close()
+    return out
+
+
+def make_app(db_path: str, interval: int, tz: int) -> web.Application:
+    async def index(request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(_HTML, headers={"Cache-Control": "no-cache"})
+
+    async def api_data(request: web.Request) -> web.Response:
+        range_key = request.query.get("range", "7d")
+        if range_key not in RANGES:
+            return web.json_response({"error": f"range: одно из {', '.join(RANGES)}"}, status=400)
+        try:
+            payload = await asyncio.to_thread(build_payload, db_path, range_key, interval, tz)
+        except sqlite3.Error as e:
+            logger.error(f"❌ База телеметрии: {e!r}")
+            return web.json_response({"error": "база недоступна"}, status=503)
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/api/data", api_data)
+    return app

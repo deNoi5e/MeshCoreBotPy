@@ -1,0 +1,358 @@
+"""Опрос телеметрии своих нод и запись в SQLite (`TELEMETRY_DB`).
+
+Каждые `TELEMETRY_INTERVAL` (по умолчанию час) бот просит у каждой ноды из
+`TELEMETRY_NODES` два ответа: статус (радио-счётчики, шум, аптайм, батарея) и
+телеметрию LPP (напряжение, температура). Запросы идут по маршруту, который
+уже сохранён в контакте на ноде бота, — своих маршрутов модуль не ведёт.
+
+Чтобы не забивать эфир, опрос идёт строго по одной ноде: у каждой своё время
+следующего опроса (интервал ±10 %, фазы у нод со временем расходятся), а между
+началами опросов разных нод выдерживается пауза `TELEMETRY_MIN_GAP_SECONDS`.
+Не ответила — до `TELEMETRY_RETRIES` повторов с паузой
+`TELEMETRY_RETRY_DELAY_SECONDS`. Время следующего опроса берётся из базы, так
+что перезапуск бота не вызывает внеочередного опроса всех нод разом.
+
+Читает базу отдельный веб-сервис (`telemetry_web.py`, `core/telemetry_web.py`).
+"""
+
+import asyncio
+import logging
+import random
+import sqlite3
+import time
+
+logger = logging.getLogger(__name__)
+
+# Разброс интервала между опросами одной ноды: ±10 %.
+_JITTER = 0.10
+# Первый опрос ноды, которой в базе ещё нет, — не раньше чем через столько секунд после старта.
+_FIRST_POLL_DELAY_SECONDS = 30.0
+# Сколько ждать ответа ноды на один запрос, секунд (минимум; библиотека берёт
+# больше, если нода сама предложила большее время).
+_RESPONSE_TIMEOUT_SECONDS = 10
+# Соседние запросы к одной ноде (статус, затем телеметрия) — с паузой.
+_BETWEEN_REQUESTS_SECONDS = 2.0
+# Сколько подряд неудачных опросов считается «нода пропала».
+_OFFLINE_AFTER_FAILED_POLLS = 2
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS node (
+    id               INTEGER PRIMARY KEY,
+    name             TEXT    NOT NULL UNIQUE,
+    pubkey           TEXT    UNIQUE,
+    role             TEXT,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    added_at         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metric (
+    key     TEXT PRIMARY KEY,
+    title   TEXT NOT NULL,
+    unit    TEXT NOT NULL,
+    kind    TEXT NOT NULL CHECK (kind IN ('gauge', 'counter')),
+    source  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS poll (
+    node_id   INTEGER NOT NULL REFERENCES node(id),
+    ts        INTEGER NOT NULL,
+    ok        INTEGER NOT NULL,
+    rtt_ms    INTEGER,
+    attempts  INTEGER NOT NULL DEFAULT 1,
+    path_len  INTEGER,
+    path_hex  TEXT,
+    error     TEXT,
+    PRIMARY KEY (node_id, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reading (
+    node_id  INTEGER NOT NULL REFERENCES node(id),
+    metric   TEXT    NOT NULL REFERENCES metric(key),
+    ts       INTEGER NOT NULL,
+    value    REAL    NOT NULL,
+    PRIMARY KEY (node_id, metric, ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS event (
+    id       INTEGER PRIMARY KEY,
+    node_id  INTEGER NOT NULL REFERENCES node(id),
+    ts       INTEGER NOT NULL,
+    kind     TEXT    NOT NULL,
+    detail   TEXT
+);
+CREATE INDEX IF NOT EXISTS event_ts ON event (ts DESC);
+"""
+
+# (ключ, название, единица, gauge/counter, источник)
+_KNOWN_METRICS = [
+    ("batt_v", "Напряжение батареи", "V", "gauge", "telemetry"),
+    ("temp_c", "Температура", "°C", "gauge", "telemetry"),
+    ("noise_floor", "Шум эфира", "dBm", "gauge", "status"),
+    ("last_snr", "SNR последнего пакета", "dB", "gauge", "status"),
+    ("last_rssi", "RSSI последнего пакета", "dBm", "gauge", "status"),
+    ("tx_queue_len", "Очередь передачи", "шт", "gauge", "status"),
+    ("uptime_s", "Аптайм", "с", "counter", "status"),
+    ("nb_recv", "Принято пакетов", "шт", "counter", "status"),
+    ("nb_sent", "Отправлено пакетов", "шт", "counter", "status"),
+    ("recv_errors", "Ошибки приёма", "шт", "counter", "status"),
+    ("airtime_s", "Эфирное время передачи", "с", "counter", "status"),
+    ("rx_airtime_s", "Эфирное время приёма", "с", "counter", "status"),
+    ("sent_flood", "Передано flood", "шт", "counter", "status"),
+    ("sent_direct", "Передано direct", "шт", "counter", "status"),
+    ("recv_flood", "Принято flood", "шт", "counter", "status"),
+    ("recv_direct", "Принято direct", "шт", "counter", "status"),
+    ("flood_dups", "Дубли flood", "шт", "counter", "status"),
+    ("direct_dups", "Дубли direct", "шт", "counter", "status"),
+    ("full_evts", "Переполнений очереди", "шт", "counter", "status"),
+]
+# Поля ответа статуса, которые называются в базе иначе.
+_STATUS_RENAMES = {"airtime": "airtime_s", "uptime": "uptime_s", "rx_airtime": "rx_airtime_s"}
+
+
+def open_db(path: str) -> sqlite3.Connection:
+    """Открывает базу (создаёт таблицы, если их нет). Писатель — только бот."""
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode = WAL")      # веб-сервис читает, пока бот пишет
+    db.execute("PRAGMA synchronous = NORMAL")
+    db.executescript(_SCHEMA)
+    db.executemany("INSERT OR IGNORE INTO metric (key, title, unit, kind, source) VALUES (?,?,?,?,?)",
+                   _KNOWN_METRICS)
+    db.commit()
+    return db
+
+
+def _ensure_metric(db: sqlite3.Connection, key: str, source: str) -> None:
+    """Незнакомая метрика (другая прошивка, другой датчик) заводится на лету."""
+    db.execute("INSERT OR IGNORE INTO metric (key, title, unit, kind, source) VALUES (?,?,?,?,?)",
+               (key, key, "", "gauge", source))
+
+
+def sync_nodes(db: sqlite3.Connection, mc, names: list[str]) -> list[dict]:
+    """Приводит таблицу `node` в соответствие с `TELEMETRY_NODES`.
+
+    Нода ищется в контактах бота по имени; ключ запоминается, чтобы переименование
+    не разрывало историю. Нет в контактах — строка всё равно заводится (опрос
+    такой ноды закончится ошибкой «нет в контактах»). Убранные из env выключаются,
+    история остаётся.
+    """
+    now = int(time.time())
+    result = []
+    for name in names:
+        contact = mc.get_contact_by_name(name)
+        pubkey = contact["public_key"] if contact else None
+        role = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}.get(contact.get("type")) if contact else None
+        row = db.execute("SELECT id FROM node WHERE name = ?", (name,)).fetchone()
+        if row is None and pubkey:
+            # Переименованная нода: тот же ключ — та же строка.
+            row = db.execute("SELECT id FROM node WHERE pubkey = ?", (pubkey,)).fetchone()
+        if row is None:
+            cur = db.execute("INSERT INTO node (name, pubkey, role, enabled, added_at) VALUES (?,?,?,1,?)",
+                             (name, pubkey, role, now))
+            node_id = cur.lastrowid
+        else:
+            node_id = row[0]
+            db.execute("UPDATE node SET name = ?, pubkey = COALESCE(?, pubkey), role = COALESCE(?, role), enabled = 1 WHERE id = ?",
+                       (name, pubkey, role, node_id))
+        result.append({"id": node_id, "name": name})
+    placeholders = ",".join("?" * len(result)) or "NULL"
+    db.execute(f"UPDATE node SET enabled = 0 WHERE id NOT IN ({placeholders})", [n["id"] for n in result])
+    db.commit()
+    return result
+
+
+def _lpp_readings(lpp) -> dict[str, float]:
+    """Ответ телеметрии (список {channel, type, value}) -> {метрика: значение}.
+
+    Канал 1 — собственные датчики ноды: voltage -> batt_v, temperature -> temp_c.
+    Остальное (внешние датчики) — под именем `<тип>_<канал>`.
+    """
+    out: dict[str, float] = {}
+    for item in lpp or []:
+        value = item.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        kind, channel = item.get("type"), item.get("channel")
+        if channel == 1 and kind == "voltage":
+            key = "batt_v"
+        elif channel == 1 and kind == "temperature":
+            key = "temp_c"
+        else:
+            key = f"{kind}_{channel}"
+        out[key] = float(value)
+    return out
+
+
+def _status_readings(status: dict) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for field, value in status.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if field == "bat":                       # мВ; свою телеметрию пишем в вольтах
+            out["batt_v_status"] = value / 1000.0
+            continue
+        out[_STATUS_RENAMES.get(field, field)] = float(value)
+    return out
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    if days:
+        return f"{days} д {hours} ч"
+    return f"{hours} ч {rest // 60} мин"
+
+
+def store_poll(db: sqlite3.Connection, node: dict, ts: int, readings: dict[str, float] | None,
+               rtt_ms: int | None, attempts: int, path_len: int | None, path_hex: str | None,
+               error: str | None, low_battery_v: float) -> None:
+    """Записывает результат опроса и события (перезагрузка, пропала/вернулась, низкий заряд)."""
+    ok = readings is not None
+    node_id = node["id"]
+    prev_polls = db.execute("SELECT ok, ts FROM poll WHERE node_id = ? ORDER BY ts DESC LIMIT ?",
+                            (node_id, _OFFLINE_AFTER_FAILED_POLLS - 1)).fetchall()
+    last_event = db.execute("SELECT kind FROM event WHERE node_id = ? ORDER BY ts DESC, id DESC LIMIT 1",
+                            (node_id,)).fetchone()
+    events: list[tuple[str, str]] = []
+
+    if ok:
+        # Батарея: свой датчик точнее, статус — запасной источник (то же напряжение в мВ).
+        if "batt_v" not in readings and "batt_v_status" in readings:
+            readings["batt_v"] = readings["batt_v_status"]
+        readings.pop("batt_v_status", None)
+
+        prev_uptime = db.execute("SELECT value FROM reading WHERE node_id = ? AND metric = 'uptime_s' "
+                                 "ORDER BY ts DESC LIMIT 1", (node_id,)).fetchone()
+        uptime = readings.get("uptime_s")
+        if prev_uptime and uptime is not None and uptime < prev_uptime[0]:
+            events.append(("reboot", f"аптайм сброшен, было {_fmt_duration(prev_uptime[0])}"))
+
+        if last_event and last_event[0] == "offline":
+            last_ok = db.execute("SELECT MAX(ts) FROM poll WHERE node_id = ? AND ok = 1", (node_id,)).fetchone()[0]
+            silent = f", молчала {_fmt_duration(ts - last_ok)}" if last_ok else ""
+            events.append(("online", f"ответила{silent}"))
+
+        batt = readings.get("batt_v")
+        if low_battery_v > 0 and batt is not None and batt < low_battery_v:
+            prev_batt = db.execute("SELECT value FROM reading WHERE node_id = ? AND metric = 'batt_v' "
+                                   "ORDER BY ts DESC LIMIT 1", (node_id,)).fetchone()
+            if prev_batt is None or prev_batt[0] >= low_battery_v:
+                events.append(("low_battery", f"{batt:.2f} В, порог {low_battery_v:.2f} В"))
+    else:
+        # Этот опрос неудачный; «пропала» — если до него подряд уже были неудачные
+        # и о пропаже ещё не сообщалось.
+        needed = _OFFLINE_AFTER_FAILED_POLLS - 1
+        if (len(prev_polls) == needed and all(not p[0] for p in prev_polls)
+                and not (last_event and last_event[0] == "offline")):
+            events.append(("offline", f"нет ответа на {_OFFLINE_AFTER_FAILED_POLLS} опроса подряд"))
+
+    with db:
+        db.execute("INSERT OR REPLACE INTO poll (node_id, ts, ok, rtt_ms, attempts, path_len, path_hex, error) "
+                   "VALUES (?,?,?,?,?,?,?,?)", (node_id, ts, int(ok), rtt_ms, attempts, path_len, path_hex, error))
+        for key, value in (readings or {}).items():
+            _ensure_metric(db, key, "other")
+            db.execute("INSERT OR REPLACE INTO reading (node_id, metric, ts, value) VALUES (?,?,?,?)",
+                       (node_id, key, ts, value))
+        for kind, detail in events:
+            db.execute("INSERT INTO event (node_id, ts, kind, detail) VALUES (?,?,?,?)", (node_id, ts, kind, detail))
+    for kind, detail in events:
+        logger.info(f"🔔 Телеметрия {node['name']}: {kind} — {detail}")
+
+
+def _contact_path(contact: dict) -> tuple[int | None, str | None]:
+    """Сохранённый на ноде маршрут до контакта: (число хопов, hex) или (None, None), если пути нет (flood)."""
+    path_len = contact.get("out_path_len")
+    if path_len is None or path_len < 0 or path_len == 255:
+        return None, None
+    return path_len, contact.get("out_path") or ""
+
+
+async def _request_once(mc, contact: dict) -> tuple[dict | None, dict | None, int | None]:
+    """Один заход: статус, затем телеметрия. Возвращает (статус, lpp, rtt статуса мс)."""
+    started = time.monotonic()
+    status = await mc.commands.req_status_sync(contact, min_timeout=_RESPONSE_TIMEOUT_SECONDS)
+    rtt = int((time.monotonic() - started) * 1000) if status else None
+    await asyncio.sleep(_BETWEEN_REQUESTS_SECONDS)
+    started = time.monotonic()
+    lpp = await mc.commands.req_telemetry_sync(contact, min_timeout=_RESPONSE_TIMEOUT_SECONDS)
+    if rtt is None and lpp:
+        rtt = int((time.monotonic() - started) * 1000)
+    return status, lpp, rtt
+
+
+async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
+    """Опрашивает одну ноду с повторами. True — хоть что-то ответило."""
+    contact = mc.get_contact_by_name(node["name"])
+    if contact is None:
+        logger.warning(f"📡 Телеметрия {node['name']}: нет в контактах бота — пропускаю")
+        store_poll(db, node, int(time.time()), None, None, 0, None, None, "нет в контактах",
+                   cfg["low_battery_v"])
+        return False
+
+    path_len, path_hex = _contact_path(contact)
+    path_text = f"{path_len} хоп., {path_hex}" if path_len is not None else "пути нет (flood)"
+    attempts = 1 + cfg["retries"]
+    error = "нет ответа"
+    for attempt in range(1, attempts + 1):
+        try:
+            status, lpp, rtt = await _request_once(mc, contact)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            status, lpp, rtt = None, None, None
+            error = f"ошибка: {e!r}"
+            logger.error(f"📡 Телеметрия {node['name']}: {error}")
+        if status or lpp:
+            readings = {**_status_readings(status or {}), **_lpp_readings(lpp)}
+            store_poll(db, node, int(time.time()), readings, rtt, attempt, path_len, path_hex, None,
+                       cfg["low_battery_v"])
+            got = ("статус" if status else "") + (" + " if status and lpp else "") + ("телеметрия" if lpp else "")
+            logger.info(f"📡 Телеметрия {node['name']}: {got}, попытка {attempt}/{attempts}, "
+                        f"путь {path_text}, "
+                        f"{readings.get('batt_v', float('nan')):.2f} В, "
+                        f"{readings.get('temp_c', float('nan')):.1f} °C")
+            return True
+        error = "нет ответа"
+        if attempt < attempts:
+            logger.warning(f"📡 Телеметрия {node['name']}: нет ответа (попытка {attempt}/{attempts}, "
+                           f"путь {path_text}), повтор через {cfg['retry_delay_seconds']:g} с")
+            await asyncio.sleep(cfg["retry_delay_seconds"])
+    logger.warning(f"📡 Телеметрия {node['name']}: нет ответа после {attempts} попыток")
+    store_poll(db, node, int(time.time()), None, None, attempts, path_len, path_hex, error, cfg["low_battery_v"])
+    return False
+
+
+def _initial_due(db: sqlite3.Connection, node: dict, interval: float, now: float) -> float:
+    """Когда опрашивать ноду в первый раз после старта: по последнему опросу из базы."""
+    row = db.execute("SELECT MAX(ts) FROM poll WHERE node_id = ?", (node["id"],)).fetchone()
+    last = row[0] if row else None
+    if last is None:
+        return now + _FIRST_POLL_DELAY_SECONDS + random.uniform(0, 10)
+    return last + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
+
+
+async def telemetry_scheduler(mc, config: dict) -> None:
+    cfg = config["telemetry"]
+    names, interval = cfg["nodes"], cfg["interval_seconds"]
+    if not names or interval <= 0:
+        logger.info("📈 Опрос телеметрии отключён (TELEMETRY_NODES пуст или TELEMETRY_INTERVAL=0)")
+        return
+    db = open_db(cfg["db_path"])
+    try:
+        nodes = sync_nodes(db, mc, names)
+        logger.info(f"📈 Опрос телеметрии: {', '.join(names)}; раз в {interval / 3600:g} ч ±{_JITTER:.0%}, "
+                    f"до {cfg['retries']} повторов с паузой {cfg['retry_delay_seconds']:g} с, "
+                    f"пауза между нодами не меньше {cfg['min_gap_seconds']:g} с; база {cfg['db_path']}")
+        now = time.time()
+        due = {n["id"]: _initial_due(db, n, interval, now) for n in nodes}
+        last_end = 0.0
+        while True:
+            node = min(nodes, key=lambda n: due[n["id"]])
+            wait = max(due[node["id"]] - time.time(), last_end + cfg["min_gap_seconds"] - time.time(), 0.0)
+            await asyncio.sleep(wait)
+            try:
+                await poll_node(mc, db, node, cfg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"❌ Ошибка опроса телеметрии {node['name']}: {e!r}")
+            last_end = time.time()
+            due[node["id"]] = last_end + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
+    finally:
+        db.close()

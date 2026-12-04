@@ -23,6 +23,7 @@ from core.contacts import (
 )
 from core.moon import OMSK_LAT, OMSK_LON
 from core.msgsplit import split_msg, str_byte_len
+from core.telemetry import telemetry_scheduler
 from core.traffic import traffic_broadcast_scheduler
 from core.uvb76 import uvb76_broadcast_scheduler
 from core.versions import SOURCES as versions_sources, versions_broadcast_scheduler
@@ -287,6 +288,56 @@ def _uvb76_daily_time() -> tuple[int, int] | None:
     return hour, minute
 
 
+TELEMETRY_INTERVAL_DEFAULT = "1h"
+# Чаще не опрашиваем: каждый опрос — несколько пакетов в общем эфире.
+TELEMETRY_MIN_INTERVAL_SECONDS = 10 * 60
+
+
+def _telemetry_settings() -> dict:
+    """Опрос телеметрии своих нод из env (см. core/telemetry.py).
+
+    `TELEMETRY_NODES` — имена нод через запятую, как в контактах бота; пусто —
+    опрос выключен. `TELEMETRY_INTERVAL` — `30m`/`1h`/`2h` (по умолчанию час, меньше
+    10 минут зажимается до 10, 0 — выключить). Нечитаемое значение — умолчание
+    с предупреждением.
+    """
+    def non_negative_number(name: str, default: float) -> float:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            value = float(raw.strip())
+            if value < 0:
+                raise ValueError
+        except ValueError:
+            logger.warning(f"⚠️  {name}={raw!r} некорректно (ожидается число >= 0), использую {default:g}")
+            return default
+        return value
+
+    names = [part.strip() for part in os.environ.get("TELEMETRY_NODES", "").split(",") if part.strip()]
+    raw_interval = os.environ.get("TELEMETRY_INTERVAL", TELEMETRY_INTERVAL_DEFAULT)
+    interval = _parse_interval_seconds(raw_interval)
+    if interval is None:
+        logger.warning(f"⚠️  TELEMETRY_INTERVAL={raw_interval!r} не разобрать (ожидается 30m/1h/2h), "
+                       f"использую {TELEMETRY_INTERVAL_DEFAULT}")
+        interval = _parse_interval_seconds(TELEMETRY_INTERVAL_DEFAULT)
+    if interval and interval < TELEMETRY_MIN_INTERVAL_SECONDS:
+        logger.warning(f"⚠️  TELEMETRY_INTERVAL={raw_interval!r} меньше 10 минут, использую 10m")
+        interval = TELEMETRY_MIN_INTERVAL_SECONDS
+    db_path = os.environ.get("TELEMETRY_DB", "telemetry.db").strip() or "telemetry.db"
+    if not os.path.isabs(db_path):
+        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), db_path)
+    return {
+        "nodes": names,
+        "interval_seconds": interval,
+        "retries": int(non_negative_number("TELEMETRY_RETRIES", 3)),
+        "retry_delay_seconds": non_negative_number("TELEMETRY_RETRY_DELAY_SECONDS", 15),
+        "min_gap_seconds": non_negative_number("TELEMETRY_MIN_GAP_SECONDS", 120),
+        "low_battery_v": non_negative_number("TELEMETRY_LOW_BATT_V", 3.5),
+        "db_path": db_path,
+    }
+
+
 class DeviceDisconnected(Exception):
     """Связь с устройством по COM-порту потеряна посреди работы бота."""
 
@@ -358,6 +409,7 @@ def load_settings():
         # Удаление с ноды контактов, которых давно не слышно: при старте
         # сессии и затем с интервалом. Избранные не трогаются.
         "contacts_cleanup": _contacts_cleanup_settings(),
+        "telemetry": _telemetry_settings(),
         # Канал, куда сообщать о каждом новом контакте на ноде. Не задан — не сообщать.
         "contacts_new_channel_idx": (int(os.environ["CONTACTS_NEW_CHANNEL_IDX"])
                                      if os.environ.get("CONTACTS_NEW_CHANNEL_IDX", "").strip()
@@ -889,6 +941,7 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
         versions_broadcast_scheduler(mc, config),
         uvb76_broadcast_scheduler(mc, config),
         contacts_cleanup_scheduler(mc, config),
+        telemetry_scheduler(mc, config),
         announce_bot_version(),
         advert_scheduler(),
     )

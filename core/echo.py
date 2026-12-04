@@ -161,9 +161,19 @@ class OwnSends:
                 self._remember('advert', "flood-advert бота")
             return result
 
+        # Запросы к другим нодам (статус, телеметрия — core/telemetry.py): под тем же
+        # замком, но без паузы. Замок держится только на время отправки команды и ответа
+        # ноды MSG_SENT, а не на ожидание ответа удалённой ноды — так команда не
+        # пересекается с отправкой сообщения, и ответ ноды не засчитывается чужой команде.
+        send_binary_req = commands.send_binary_req
+
+        async def paced_binary_req(*args, **kwargs):
+            return await paced(send_binary_req, *args, gap=False, **kwargs)
+
         commands.send_chan_msg = tracked_send_chan_msg
         commands.send_msg = tracked_send_msg
         commands.send_advert = tracked_send_advert
+        commands.send_binary_req = paced_binary_req
         self._mc.subscribe(events.EventType.RX_LOG_DATA, self.on_rx_log)
 
 

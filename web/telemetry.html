@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Телеметрия нод</title>
+<style>
+/* Сверху список нод со сводкой, ниже выбранная нода (статистика + 4 графика), сравнение нод и события. */
+:root {
+  color-scheme: light;
+  --plane: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10); --hover: rgba(11,11,11,0.05);
+  --good: #0aac23; --warn: #fbb315; --crit: #dc3c3d;
+  --tint-warn: rgba(251,179,21,0.16); --tint-crit: rgba(220,60,61,0.10); --tint-good: rgba(10,172,35,0.10);
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --plane: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --hover: rgba(255,255,255,0.06);
+    --tint-crit: rgba(220,60,61,0.18); --tint-good: rgba(10,172,35,0.16);
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --plane: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --hover: rgba(255,255,255,0.06);
+  --tint-crit: rgba(220,60,61,0.18); --tint-good: rgba(10,172,35,0.16);
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--plane); color: var(--ink); font-family: var(--font); font-size: 14px; line-height: 1.45; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 20px 16px 48px; display: grid; gap: 20px; }
+h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 15px; font-weight: 650; margin: 0; }
+.muted { color: var(--ink2); }
+.num { font-variant-numeric: tabular-nums; }
+.top { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: end; justify-content: space-between; }
+.top .sub { color: var(--ink2); margin-top: 2px; }
+.note { background: var(--tint-warn); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.note[hidden] { display: none; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+.card > header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; padding: 14px 16px 0; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { font: inherit; color: var(--ink2); background: none; border: 0; padding: 6px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button[aria-pressed="true"] { color: var(--ink); font-weight: 650; background: var(--hover); }
+button:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 12px; font-weight: 600; color: var(--ink2); padding: 10px 12px; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+td { padding: 10px 12px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+th.r, td.r { text-align: right; }
+tbody tr.node { cursor: pointer; }
+tbody tr.node:hover { background: var(--hover); }
+tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inset 3px 0 0 var(--nc); }
+.namebtn { font: inherit; font-weight: 650; color: var(--ink); background: none; border: 0; padding: 0; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--nc); flex: none; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+.pill i { font-style: normal; width: 14px; height: 14px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; line-height: 1; }
+.pill.ok { background: var(--tint-good); } .pill.ok i { background: var(--good); }
+.pill.stale { background: var(--tint-warn); } .pill.stale i { background: #b57d00; }
+.pill.down { background: var(--tint-crit); } .pill.down i { background: var(--crit); }
+.pill.new { background: var(--hover); } .pill.new i { background: var(--ink2); }
+.lowbat { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--tint-warn); border: 1px solid var(--border); }
+.cellv { display: inline-flex; align-items: center; gap: 10px; }
+.spark { display: block; }
+.detail-head { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: baseline; }
+.path { font-family: var(--mono); font-size: 12px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+.chart-card { padding: 14px 16px 10px; }
+.chart-card .ct { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+.chart-card .now { font-size: 13px; color: var(--ink2); }
+.chart-card .now b { color: var(--ink); font-weight: 650; font-size: 16px; }
+.chart { position: relative; height: 190px; touch-action: pan-y; }
+.chart svg { display: block; overflow: visible; }
+.chart text { font-family: var(--font); font-size: 11px; fill: var(--ink2); }
+.tip { position: absolute; pointer-events: none; z-index: 5; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 4px 14px rgba(0,0,0,.18); border-radius: 8px; padding: 8px 10px; font-size: 12px; white-space: nowrap; display: none; }
+.tip .tt { color: var(--ink2); margin-bottom: 4px; }
+.tip .tr { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.tip .tr b { font-weight: 650; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 8px; padding: 10px 16px 0; }
+.chip { font: inherit; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); cursor: pointer; }
+.chip[aria-pressed="false"] { color: var(--ink2); text-decoration: line-through; }
+.chip[aria-pressed="false"] .dot { background: transparent; border: 1.5px solid var(--nc); }
+.events { list-style: none; margin: 0; padding: 6px 0 8px; }
+.events li { display: grid; grid-template-columns: 22px 170px 110px 1fr; gap: 10px; align-items: center; padding: 7px 16px; border-top: 1px solid var(--grid); }
+.events li:first-child { border-top: 0; }
+.events .empty { display: block; color: var(--ink2); }
+.ev { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 800; }
+.ev.reboot { background: #6a4ce2; } .ev.offline { background: var(--crit); } .ev.online { background: var(--good); } .ev.low_battery { background: #b57d00; }
+.foot { color: var(--ink2); font-size: 12px; }
+@media (max-width: 640px) { .events li { grid-template-columns: 22px 1fr; } .events li .d1, .events li .d2, .events li .d3 { grid-column: 2; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>Телеметрия нод</h1>
+      <div class="sub" id="sub">загрузка…</div>
+    </div>
+    <div class="seg" role="group" aria-label="Период" id="rangeSeg">
+      <button data-r="24h" aria-pressed="false">24 часа</button>
+      <button data-r="7d" aria-pressed="true">7 дней</button>
+      <button data-r="30d" aria-pressed="false">30 дней</button>
+      <button data-r="90d" aria-pressed="false">90 дней</button>
+    </div>
+  </div>
+
+  <div class="note" id="note" hidden role="status"></div>
+
+  <section class="card" aria-labelledby="h-nodes">
+    <header><h2 id="h-nodes">Ноды</h2><span class="muted">нажмите на строку, чтобы открыть подробности</span></header>
+    <div class="scroll"><table id="nodeTable"></table></div>
+  </section>
+
+  <section id="detail" class="card" style="padding-bottom:16px" aria-live="polite" hidden></section>
+
+  <section class="card" aria-labelledby="h-cmp" id="cmpCard" hidden>
+    <header><h2 id="h-cmp">Сравнение нод</h2>
+      <div class="seg" role="group" aria-label="Метрика сравнения" id="cmpSeg">
+        <button data-m="batt_v" aria-pressed="true">Напряжение</button>
+        <button data-m="temp_c" aria-pressed="false">Температура</button>
+      </div>
+    </header>
+    <div class="legend" id="cmpLegend"></div>
+    <div style="padding:6px 16px 14px"><div class="chart" id="cmpChart" style="height:230px"></div></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-ev">
+    <header style="padding-bottom:6px"><h2 id="h-ev">События</h2><span class="muted">перезагрузки, пропажи, низкий заряд</span></header>
+    <ul class="events" id="events"></ul>
+  </section>
+
+  <div class="foot" id="foot"></div>
+</div>
+
+<script>
+(function () {
+  var D = null, TZ = 6, NOW = 0, INTERVAL = 3600, BUCKET = 0;
+  var COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
+  var RSEC = { '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400, '90d': 90 * 86400 };
+  var RLABEL = { '24h': '24 часа', '7d': '7 дней', '30d': '30 дней', '90d': '90 дней' };
+  var range = '7d', selected = 0, cmpMetric = 'batt_v', hidden = { batt_v: {}, temp_c: {} };
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function lt(ts) { return new Date((ts + TZ * 3600) * 1000); }
+  function hm(ts) { var d = lt(ts); return pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()); }
+  function dm(ts) { var d = lt(ts); return pad(d.getUTCDate()) + '.' + pad(d.getUTCMonth() + 1); }
+  function dhm(ts) { return dm(ts) + ' ' + hm(ts); }
+  function ago(sec) {
+    if (sec < 90) return 'только что';
+    if (sec < 3600) return Math.round(sec / 60) + ' мин назад';
+    if (sec < 86400) return Math.floor(sec / 3600) + ' ч ' + Math.round(sec % 3600 / 60) + ' мин назад';
+    return Math.floor(sec / 86400) + ' д ' + Math.floor(sec % 86400 / 3600) + ' ч назад';
+  }
+  function dur(sec) { var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600); return d ? d + ' д ' + h + ' ч' : h + ' ч ' + Math.floor(sec % 3600 / 60) + ' мин'; }
+  function f(v, dec) { return v == null ? '—' : v.toFixed(dec).replace('-', '−'); }
+  var META = {
+    batt_v: { title: 'Напряжение батареи', unit: 'В', dec: 2 },
+    temp_c: { title: 'Температура', unit: '°C', dec: 1 },
+    noise_floor: { title: 'Шум эфира', unit: 'dBm', dec: 0 },
+    last_snr: { title: 'SNR последнего пакета', unit: 'dB', dec: 1 },
+    rx_pph: { title: 'Принято пакетов в час', unit: 'пак/ч', dec: 0 }
+  };
+  function isLow(v) { return v != null && v < 3.5; }
+  function lastVal(ser) { return ser && ser.length ? ser[ser.length - 1][1] : null; }
+  function intervalText() { return INTERVAL % 3600 === 0 ? (INTERVAL / 3600 === 1 ? 'час' : INTERVAL / 3600 + ' ч') : Math.round(INTERVAL / 60) + ' мин'; }
+
+  function spark(pts, color) {
+    var w = 84, h = 24, p = 3;
+    if (!pts || pts.length < 2) return '';
+    var t0 = pts[0][0], t1 = pts[pts.length - 1][0], lo = Infinity, hi = -Infinity, i;
+    for (i = 0; i < pts.length; i++) { lo = Math.min(lo, pts[i][1]); hi = Math.max(hi, pts[i][1]); }
+    if (hi - lo < 0.05) { hi += 0.03; lo -= 0.03; }
+    var d = '', X, Y;
+    for (i = 0; i < pts.length; i++) {
+      X = p + (pts[i][0] - t0) / (t1 - t0 || 1) * (w - 2 * p); Y = h - p - (pts[i][1] - lo) / (hi - lo) * (h - 2 * p);
+      d += (i ? 'L' : 'M') + X.toFixed(1) + ' ' + Y.toFixed(1);
+    }
+    return '<svg class="spark" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true"><path d="' + d + '" fill="none" style="stroke:' + color + '" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><circle cx="' + X.toFixed(1) + '" cy="' + Y.toFixed(1) + '" r="2.6" style="fill:' + color + '" stroke="var(--surface)" stroke-width="1.5"/></svg>';
+  }
+
+  var STATUS = { ok: ['✓', 'в сети'], stale: ['!', 'давно не слышно'], down: ['✕', 'нет связи'], 'new': ['…', 'ждём первого опроса'] };
+  function renderTable() {
+    var h = '<thead><tr><th>Нода</th><th>Состояние</th><th>Батарея, 7 д</th><th class="r">Темп.</th><th class="r">Шум</th><th class="r">Аптайм</th><th class="r">Опросов удалось, 7 д</th><th>Последний ответ</th></tr></thead><tbody>';
+    D.nodes.forEach(function (n, i) {
+      var s = STATUS[n.status], v = n.latest.batt_v;
+      h += '<tr class="node" data-i="' + i + '" aria-selected="' + (i === selected) + '" style="--nc:' + COLORS[i % COLORS.length] + '">' +
+        '<td><button class="namebtn" data-i="' + i + '"><span class="dot"></span>' + esc(n.name) + '</button><div class="muted" style="font-size:12px;margin-left:18px">' + esc(ROLE[n.role] || '') + '</div></td>' +
+        '<td><span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span></td>' +
+        '<td><span class="cellv"><span class="num" style="min-width:3.2em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
+        '<td class="r num">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + '</td>' +
+        '<td class="r num">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + '</td>' +
+        '<td class="r num">' + (n.latest.uptime_s == null ? '—' : dur(n.latest.uptime_s)) + '</td>' +
+        '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
+        '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) : 'ни разу') + '</td></tr>';
+    });
+    $('nodeTable').innerHTML = h + '</tbody>';
+  }
+  var ROLE = { repeater: 'репитер', room: 'комната', companion: 'компаньон', sensor: 'датчик' };
+
+  /* ---------- графики ---------- */
+  function niceStep(span, n) {
+    var raw = span / n, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p;
+  }
+  function xticks(T0, T1, r) {
+    var off = TZ * 3600, step, t, out = [];
+    if (r === '24h') { step = 6 * 3600; t = Math.ceil((T0 + off) / step) * step - off; }
+    else { step = (r === '7d' ? 1 : r === '30d' ? 5 : 15) * 86400; t = Math.ceil((T0 + off) / 86400) * 86400 - off; }
+    for (; t <= T1; t += step) out.push(t);
+    return out;
+  }
+  function draw(host, cfg) {
+    var W = host.clientWidth || 400, H = cfg.h || host.clientHeight || 190;
+    var m = { l: 44, r: 12, t: 8, b: 22 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+    var lo = Infinity, hi = -Infinity;
+    cfg.series.forEach(function (s) { s.pts.forEach(function (p) { lo = Math.min(lo, s.band ? p[2] : p[1]); hi = Math.max(hi, s.band ? p[3] : p[1]); }); });
+    if (!isFinite(lo)) { host.innerHTML = '<div class="muted" style="padding:70px 0;text-align:center">нет данных за период</div>'; return; }
+    var span = cfg.minSpan || 0.1;
+    if (hi - lo < span) { var c = (hi + lo) / 2; lo = c - span / 2; hi = c + span / 2; }
+    var step = niceStep(hi - lo, 4), y0 = Math.floor((lo - (hi - lo) * 0.06) / step) * step, y1 = Math.ceil((hi + (hi - lo) * 0.06) / step) * step;
+    var T0 = cfg.t0, T1 = cfg.t1;
+    function X(t) { return m.l + (t - T0) / (T1 - T0) * iw; }
+    function Y(v) { return m.t + (1 - (v - y0) / (y1 - y0)) * ih; }
+    var ydec = step < 1 ? (step < 0.1 ? 2 : 1) : 0;
+    var out = '<svg width="' + W + '" height="' + H + '" role="img" aria-label="' + esc(cfg.label || '') + '">', v;
+    for (v = y0; v <= y1 + step / 2; v += step) {
+      out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '" style="stroke:var(--grid)" stroke-width="1"/>' +
+        '<text x="' + (m.l - 7) + '" y="' + (Y(v) + 4).toFixed(1) + '" text-anchor="end" class="num">' + f(v, ydec) + '</text>';
+    }
+    xticks(T0, T1, cfg.range).forEach(function (t) {
+      var x = X(t), lab = (cfg.range === '24h' && hm(t) !== '00:00') ? hm(t) : dm(t);
+      out += '<line x1="' + x.toFixed(1) + '" x2="' + x.toFixed(1) + '" y1="' + m.t + '" y2="' + (m.t + ih) + '" style="stroke:var(--grid)" stroke-width="1" opacity=".55"/>' +
+        '<text x="' + x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + lab + '</text>';
+    });
+    out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (m.t + ih) + '" y2="' + (m.t + ih) + '" style="stroke:var(--axis)" stroke-width="1"/>';
+    cfg.series.forEach(function (s) {
+      var segs = [], cur = [];
+      s.pts.forEach(function (p, i) {
+        if (i && p[0] - s.pts[i - 1][0] > cfg.gap) { segs.push(cur); cur = []; }
+        cur.push(p);
+      });
+      segs.push(cur);
+      segs.forEach(function (sg) {
+        if (s.band && sg.length > 1) {
+          var up = '', dn = '', i;
+          sg.forEach(function (p, i) { up += (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[3]).toFixed(1); });
+          for (i = sg.length - 1; i >= 0; i--) dn += 'L' + X(sg[i][0]).toFixed(1) + ' ' + Y(sg[i][2]).toFixed(1);
+          out += '<path d="' + up + dn + 'Z" style="fill:' + s.color + '" opacity=".16"/>';
+        }
+        var d = '';
+        sg.forEach(function (p, i) { d += (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1); });
+        if (sg.length === 1) out += '<circle cx="' + X(sg[0][0]).toFixed(1) + '" cy="' + Y(sg[0][1]).toFixed(1) + '" r="2.5" style="fill:' + s.color + '"/>';
+        else out += '<path d="' + d + '" fill="none" style="stroke:' + s.color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+      });
+      if (s.pts.length <= 60) s.pts.forEach(function (p) { out += '<circle cx="' + X(p[0]).toFixed(1) + '" cy="' + Y(p[1]).toFixed(1) + '" r="2.4" style="fill:' + s.color + '"/>'; });
+      var lp = s.pts[s.pts.length - 1];
+      if (lp) out += '<circle cx="' + X(lp[0]).toFixed(1) + '" cy="' + Y(lp[1]).toFixed(1) + '" r="3.5" style="fill:' + s.color + '" stroke="var(--surface)" stroke-width="2"/>';
+    });
+    out += '<g class="hv" style="display:none"><line y1="' + m.t + '" y2="' + (m.t + ih) + '" style="stroke:var(--ink2)" stroke-width="1" stroke-dasharray="3 3"/></g></svg><div class="tip"></div>';
+    host.innerHTML = out;
+    var svg = host.querySelector('svg'), hv = host.querySelector('.hv'), vl = hv.querySelector('line'), tip = host.querySelector('.tip'), dots = [];
+    cfg.series.forEach(function (s) {
+      var c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('r', 5); c.style.fill = s.color; c.setAttribute('stroke', 'var(--surface)'); c.setAttribute('stroke-width', 2);
+      hv.appendChild(c); dots.push(c);
+    });
+    function nearest(pts, t) {
+      var a = 0, b = pts.length - 1;
+      while (b - a > 1) { var mid = (a + b) >> 1; if (pts[mid][0] < t) a = mid; else b = mid; }
+      return Math.abs(pts[a][0] - t) <= Math.abs(pts[b][0] - t) ? pts[a] : pts[b];
+    }
+    function leave() { hv.style.display = 'none'; tip.style.display = 'none'; }
+    function move(ev) {
+      var r = svg.getBoundingClientRect(), px = ev.clientX - r.left;
+      if (px < m.l || px > W - m.r) return leave();
+      var t = T0 + (px - m.l) / iw * (T1 - T0), rows = '', first = null;
+      cfg.series.forEach(function (s, i) {
+        if (!s.pts.length) { dots[i].style.display = 'none'; return; }
+        var p = nearest(s.pts, t);
+        if (Math.abs(p[0] - t) > cfg.gap) { dots[i].style.display = 'none'; return; }
+        first = first || p;
+        dots[i].style.display = ''; dots[i].setAttribute('cx', X(p[0])); dots[i].setAttribute('cy', Y(p[1]));
+        rows += '<div class="tr"><span style="display:inline-flex;align-items:center;gap:6px"><span class="dot" style="--nc:' + s.color + ';width:8px;height:8px"></span>' + esc(cfg.series.length > 1 ? s.name : cfg.name) + '</span><b class="num">' + f(p[1], cfg.dec) + ' ' + cfg.unit + '</b></div>' +
+          (s.band && p[2] !== p[3] ? '<div class="muted num" style="margin-left:14px">' + f(p[2], cfg.dec) + ' … ' + f(p[3], cfg.dec) + '</div>' : '');
+      });
+      if (!first) return leave();
+      var xx = X(first[0]);
+      vl.setAttribute('x1', xx); vl.setAttribute('x2', xx); hv.style.display = '';
+      tip.innerHTML = '<div class="tt">' + dhm(first[0]) + (BUCKET ? ' · среднее за ' + BUCKET / 3600 + ' ч' : '') + '</div>' + rows; tip.style.display = 'block';
+      var tw = tip.offsetWidth; tip.style.left = (xx + 14 + tw > W ? xx - 14 - tw : xx + 14) + 'px'; tip.style.top = '4px';
+    }
+    host.onpointermove = move; host.onpointerleave = leave; host.onpointerdown = move;
+  }
+  function gap() { return BUCKET ? BUCKET * 2.5 : INTERVAL * 2.5; }
+
+  /* ---------- выбранная нода ---------- */
+  var CHARTS = ['batt_v', 'temp_c', 'noise_floor', 'rx_pph'];
+  function pathStr(n) {
+    if (n.hops == null) return 'пути нет, flood';
+    if (!n.hops || !n.path) return 'прямая связь';
+    var size = n.path.length / n.hops, parts = [], i;
+    for (i = 0; i < n.hops; i++) parts.push(n.path.substr(i * size, size));
+    return parts.join(' → ') + ' · ' + n.hops + ' ' + (n.hops === 1 ? 'хоп' : n.hops < 5 ? 'хопа' : 'хопов');
+  }
+  function renderDetail() {
+    var det = $('detail');
+    if (!D.nodes.length) { det.hidden = true; return; }
+    det.hidden = false;
+    var n = D.nodes[selected], col = COLORS[selected % COLORS.length], s = STATUS[n.status];
+    var rows = ['batt_v', 'temp_c', 'noise_floor', 'last_snr', 'rx_pph'].map(function (k) {
+      var x = n.stats[k] || {}, M = META[k], nowv = k === 'rx_pph' ? lastVal(n.series.rx_pph) : n.latest[k];
+      var at = function (ts) { return ts ? ' <span class="muted">· ' + (range === '24h' ? hm(ts) : dhm(ts)) + '</span>' : ''; };
+      return '<tr><td>' + M.title + '</td><td class="r num"><b>' + f(nowv, M.dec) + '</b> <span class="muted">' + M.unit + '</span></td>' +
+        '<td class="r num">' + f(x.vmin, M.dec) + at(x.ts_min) + '</td><td class="r num">' + f(x.vavg, M.dec) + '</td><td class="r num">' + f(x.vmax, M.dec) + at(x.ts_max) + '</td></tr>';
+    }).join('');
+    var polls = n.polls.map(function (p) {
+      return '<span class="pill ' + (p.ok ? 'ok' : 'down') + '" title="' + dhm(p.ts) + (p.attempts > 1 ? ', попыток: ' + p.attempts : '') + '"><i>' + (p.ok ? '✓' : '✕') + '</i>' + dhm(p.ts) + (p.ok ? ' · ' + (p.rtt_ms / 1000).toFixed(1) + ' с' : ' · ' + esc(p.error || 'нет ответа')) + (p.attempts > 1 ? ' · ×' + p.attempts : '') + '</span>';
+    }).join(' ');
+    det.innerHTML = '<header style="padding-bottom:10px"><div class="detail-head" style="--nc:' + col + '"><h2 style="display:flex;align-items:center;gap:8px;font-size:18px"><span class="dot"></span>' + esc(n.name) + '</h2>' +
+      '<span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span>' +
+      '<span class="muted">маршрут из контактов бота: <span class="path">' + pathStr(n) + '</span></span></div>' +
+      '<span class="muted">период: ' + RLABEL[range] + '</span></header>' +
+      '<div class="scroll" style="padding:0 4px"><table><thead><tr><th>Показатель</th><th class="r">Сейчас</th><th class="r">Мин</th><th class="r">Среднее</th><th class="r">Макс</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<div style="padding:10px 16px 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="muted" style="margin-right:4px">Последние опросы:</span>' + (polls || '<span class="muted">пока не было</span>') + '</div>' +
+      '<div class="grid2" style="padding:14px 16px 0" id="charts"></div>';
+    var host = $('charts');
+    CHARTS.forEach(function (k) {
+      var M = META[k], nowv = k === 'rx_pph' ? lastVal(n.series.rx_pph) : n.latest[k], card = document.createElement('div');
+      card.className = 'card chart-card';
+      card.innerHTML = '<div class="ct"><h2>' + M.title + ', ' + M.unit + '</h2><span class="now">сейчас <b class="num">' + f(nowv, M.dec) + '</b></span></div><div class="chart" data-k="' + k + '"></div>';
+      host.appendChild(card);
+    });
+    drawDetailCharts();
+  }
+  function drawDetailCharts() {
+    if (!D || !D.nodes.length) return;
+    var n = D.nodes[selected], col = COLORS[selected % COLORS.length];
+    document.querySelectorAll('#charts .chart').forEach(function (el) {
+      var k = el.getAttribute('data-k'), M = META[k];
+      draw(el, { series: [{ name: n.name, color: col, pts: n.series[k] || [], band: !!BUCKET }], unit: M.unit, dec: M.dec, name: M.title,
+        t0: NOW - RSEC[range], t1: NOW, range: range, gap: gap(), minSpan: k === 'batt_v' ? 0.2 : k === 'temp_c' ? 2 : 4, label: M.title });
+    });
+  }
+
+  /* ---------- сравнение ---------- */
+  function renderCompare() {
+    var card = $('cmpCard');
+    if (!D.nodes.length) { card.hidden = true; return; }
+    card.hidden = false;
+    var hid = hidden[cmpMetric];
+    $('cmpLegend').innerHTML = D.nodes.map(function (n, i) {
+      return '<button class="chip" data-i="' + i + '" aria-pressed="' + !hid[i] + '" style="--nc:' + COLORS[i % COLORS.length] + '"><span class="dot"></span>' + esc(n.name) + '</button>';
+    }).join('');
+    var M = META[cmpMetric];
+    draw($('cmpChart'), {
+      series: D.nodes.map(function (n, i) { return { name: n.name, color: COLORS[i % COLORS.length], pts: hid[i] ? [] : (n.series[cmpMetric] || []), band: false }; }),
+      unit: M.unit, dec: M.dec, name: M.title, t0: NOW - RSEC[range], t1: NOW, range: range, gap: gap(), minSpan: cmpMetric === 'batt_v' ? 0.3 : 4, h: 230, label: M.title + ', все ноды'
+    });
+  }
+
+  var EV = { reboot: ['↻', 'Перезагрузка'], offline: ['✕', 'Пропала'], online: ['✓', 'Вернулась'], low_battery: ['!', 'Низкий заряд'] };
+  function renderEvents() {
+    $('events').innerHTML = D.events.length ? D.events.map(function (e) {
+      var ev = EV[e.kind] || ['•', e.kind];
+      return '<li><span class="ev ' + esc(e.kind) + '" aria-hidden="true">' + ev[0] + '</span><span class="d1 num">' + dhm(e.ts) + ' <span class="muted">· ' + ago(NOW - e.ts).replace(' назад', '') + '</span></span><span class="d2"><b>' + esc(e.node) + '</b></span><span class="d3"><b>' + ev[1] + '.</b> <span class="muted">' + esc(e.detail || '') + '</span></span></li>';
+    }).join('') : '<li class="empty">Событий пока нет.</li>';
+  }
+
+  function render() {
+    var note = $('note');
+    if (!D.nodes.length) {
+      note.hidden = false;
+      note.textContent = 'Данных пока нет. Бот создаёт базу при запуске и опрашивает ноды из TELEMETRY_NODES; первые значения появятся через минуту-две после старта.';
+    } else { note.hidden = true; }
+    if (selected >= D.nodes.length) selected = 0;
+    $('sub').textContent = 'Омск, UTC+' + TZ + ' · данные на ' + dhm(NOW) + ' · опрос раз в ' + intervalText();
+    $('foot').textContent = BUCKET ? 'Ряды за ' + RLABEL[range] + ' укрупнены: точка — среднее за ' + BUCKET / 3600 + ' ч, полоса — мин и макс. Время по Омску (UTC+' + TZ + ').' : 'Время по Омску (UTC+' + TZ + '). Цвет ноды одинаков во всех графиках.';
+    renderTable(); renderDetail(); renderCompare(); renderEvents();
+  }
+
+  function load() {
+    return fetch('api/data?range=' + range, { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      D = d; TZ = d.tz; NOW = d.generated_at; INTERVAL = d.interval_s; BUCKET = d.bucket_s || 0;
+      render();
+    }).catch(function (e) {
+      var note = $('note'); note.hidden = false; note.textContent = 'Не удалось загрузить данные: ' + e.message + '. Страница повторит попытку сама.';
+    });
+  }
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('button, tr.node');
+    if (!t || !D) return;
+    if (t.closest('#rangeSeg')) {
+      range = t.getAttribute('data-r');
+      document.querySelectorAll('#rangeSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b === t); });
+      load();
+    } else if (t.closest('#cmpSeg')) {
+      cmpMetric = t.getAttribute('data-m');
+      document.querySelectorAll('#cmpSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b === t); });
+      renderCompare();
+    } else if (t.classList.contains('chip')) {
+      var i = +t.getAttribute('data-i'); hidden[cmpMetric][i] = !hidden[cmpMetric][i]; renderCompare();
+    } else if (t.hasAttribute('data-i')) {
+      selected = +t.getAttribute('data-i'); renderTable(); renderDetail();
+    }
+  });
+  var rt;
+  window.addEventListener('resize', function () { clearTimeout(rt); rt = setTimeout(function () { drawDetailCharts(); if (D) renderCompare(); }, 120); });
+  load();
+  setInterval(load, 5 * 60 * 1000);
+})();
+</script>
+</body>
+</html>
