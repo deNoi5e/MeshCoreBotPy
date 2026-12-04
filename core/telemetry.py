@@ -9,17 +9,23 @@
 следующего опроса (интервал ±10 %, фазы у нод со временем расходятся), а между
 началами опросов разных нод выдерживается пауза `TELEMETRY_MIN_GAP_SECONDS`.
 Не ответила — до `TELEMETRY_RETRIES` повторов с паузой
-`TELEMETRY_RETRY_DELAY_SECONDS`. Время следующего опроса берётся из базы, так
+`TELEMETRY_RETRY_DELAY_SECONDS`. Ответила только половина (статус или телеметрия) —
+недостающая добирается одним повторным запросом через ту же паузу, и опрос
+записывается удачным; в логе и в `poll.error` — причина, по которой части нет. Время следующего опроса берётся из базы, так
 что перезапуск бота не вызывает внеочередного опроса всех нод разом.
 
 Читает базу отдельный веб-сервис (`telemetry_web.py`, `core/telemetry_web.py`).
 """
 
 import asyncio
+import contextlib
 import logging
 import random
 import sqlite3
 import time
+
+from meshcore.events import EventType
+from meshcore.packets import BinaryReqType
 
 logger = logging.getLogger(__name__)
 
@@ -263,17 +269,44 @@ def _contact_path(contact: dict) -> tuple[int | None, str | None]:
     return path_len, contact.get("out_path") or ""
 
 
-async def _request_once(mc, contact: dict) -> tuple[dict | None, dict | None, int | None]:
-    """Один заход: статус, затем телеметрия. Возвращает (статус, lpp, rtt статуса мс)."""
+async def _fetch(mc, contact: dict, what: str) -> tuple[dict | list | None, str | None, int | None]:
+    """Один запрос к ноде: `what` — "status" или "telemetry".
+
+    Возвращает (ответ, причина неудачи, время ответа в мс). Библиотечные
+    `req_*_sync` при любой неудаче отдают просто None, поэтому запрос собран
+    здесь сам, по их образцу: так в логе видно, отказала ли нода сразу (на саму
+    команду пришёл ERROR) или команда ушла, а ответ не пришёл.
+    """
+    if what == "status":
+        kind, response = BinaryReqType.STATUS, EventType.STATUS_RESPONSE
+    else:
+        kind, response = BinaryReqType.TELEMETRY, EventType.TELEMETRY_RESPONSE
+    # Тот же замок, что у `req_*_sync` библиотеки: запросы к нодам идут по одному.
+    lock = getattr(mc.commands, "_mesh_request_lock", None) or contextlib.nullcontext()
     started = time.monotonic()
-    status = await mc.commands.req_status_sync(contact, min_timeout=_RESPONSE_TIMEOUT_SECONDS)
-    rtt = int((time.monotonic() - started) * 1000) if status else None
-    await asyncio.sleep(_BETWEEN_REQUESTS_SECONDS)
-    started = time.monotonic()
-    lpp = await mc.commands.req_telemetry_sync(contact, min_timeout=_RESPONSE_TIMEOUT_SECONDS)
-    if rtt is None and lpp:
-        rtt = int((time.monotonic() - started) * 1000)
-    return status, lpp, rtt
+    try:
+        async with lock:
+            sent = await mc.commands.send_binary_req(contact, kind, min_timeout=_RESPONSE_TIMEOUT_SECONDS)
+            if sent.type == EventType.ERROR:
+                # no_event_received — библиотека не дождалась от НАШЕЙ ноды подтверждения
+                # команды (MSG_SENT); остальное — ответ ноды ERROR (отказ).
+                reason = sent.payload.get("reason") if isinstance(sent.payload, dict) else None
+                if reason == "no_event_received":
+                    return None, "нода бота не подтвердила команду (нет MSG_SENT)", None
+                return None, f"нода бота отклонила команду: {sent.payload}", None
+            timeout = max(sent.payload.get("suggested_timeout", 0) / 800, _RESPONSE_TIMEOUT_SECONDS)
+            event = await mc.dispatcher.wait_for_event(
+                response, attribute_filters={"tag": sent.payload["expected_ack"].hex()}, timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        return None, f"ошибка: {e!r}", None
+    if event is None:
+        return None, f"ответ не пришёл за {timeout:g} с", None
+    payload = event.payload["lpp"] if what == "telemetry" else event.payload
+    if not payload:
+        return None, "пустой ответ", None
+    return payload, None, int((time.monotonic() - started) * 1000)
 
 
 async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
@@ -287,33 +320,46 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
 
     path_len, path_hex = _contact_path(contact)
     path_text = f"{path_len} хоп., {path_hex}" if path_len is not None else "пути нет (flood)"
+    name, delay = node["name"], cfg["retry_delay_seconds"]
     attempts = 1 + cfg["retries"]
     error = "нет ответа"
     for attempt in range(1, attempts + 1):
-        try:
-            status, lpp, rtt = await _request_once(mc, contact)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            status, lpp, rtt = None, None, None
-            error = f"ошибка: {e!r}"
-            logger.error(f"📡 Телеметрия {node['name']}: {error}")
+        status, why_status, rtt_status = await _fetch(mc, contact, "status")
+        await asyncio.sleep(_BETWEEN_REQUESTS_SECONDS)
+        lpp, why_lpp, rtt_lpp = await _fetch(mc, contact, "telemetry")
+        rtt = rtt_status or rtt_lpp
         if status or lpp:
+            note = None
+            if not (status and lpp):
+                # Ответила только половина: добираем недостающую одним запросом, а не
+                # повторяем весь опрос — нода, не умеющая что-то одно, не должна
+                # получать лишние запросы каждый раз.
+                what, missing, why = (("status", "статус", why_status) if not status
+                                      else ("telemetry", "телеметрия", why_lpp))
+                logger.warning(f"📡 Телеметрия {name}: нет части «{missing}» ({why}, путь {path_text}); "
+                               f"добираю её один раз через {delay:g} с")
+                await asyncio.sleep(delay)
+                extra, why_extra, rtt_extra = await _fetch(mc, contact, what)
+                if extra:
+                    status, lpp = (extra, lpp) if what == "status" else (status, extra)
+                    rtt = rtt or rtt_extra
+                else:
+                    note = f"нет части «{missing}»: {why_extra}"
+                    logger.warning(f"📡 Телеметрия {name}: и после повтора нет части «{missing}» ({why_extra})")
             readings = {**_status_readings(status or {}), **_lpp_readings(lpp)}
-            store_poll(db, node, int(time.time()), readings, rtt, attempt, path_len, path_hex, None,
+            store_poll(db, node, int(time.time()), readings, rtt, attempt, path_len, path_hex, note,
                        cfg["low_battery_v"])
             got = ("статус" if status else "") + (" + " if status and lpp else "") + ("телеметрия" if lpp else "")
-            logger.info(f"📡 Телеметрия {node['name']}: {got}, попытка {attempt}/{attempts}, "
-                        f"путь {path_text}, "
+            logger.info(f"📡 Телеметрия {name}: {got}, попытка {attempt}/{attempts}, путь {path_text}, "
                         f"{readings.get('batt_v', float('nan')):.2f} В, "
                         f"{readings.get('temp_c', float('nan')):.1f} °C")
             return True
-        error = "нет ответа"
+        error = f"статус: {why_status}; телеметрия: {why_lpp}"
         if attempt < attempts:
-            logger.warning(f"📡 Телеметрия {node['name']}: нет ответа (попытка {attempt}/{attempts}, "
-                           f"путь {path_text}), повтор через {cfg['retry_delay_seconds']:g} с")
-            await asyncio.sleep(cfg["retry_delay_seconds"])
-    logger.warning(f"📡 Телеметрия {node['name']}: нет ответа после {attempts} попыток")
+            logger.warning(f"📡 Телеметрия {name}: нет ответа (попытка {attempt}/{attempts}, путь {path_text}) — "
+                           f"{error}; повтор через {delay:g} с")
+            await asyncio.sleep(delay)
+    logger.warning(f"📡 Телеметрия {name}: нет ответа после {attempts} попыток — {error}")
     store_poll(db, node, int(time.time()), None, None, attempts, path_len, path_hex, error, cfg["low_battery_v"])
     return False
 

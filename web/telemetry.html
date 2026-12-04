@@ -334,7 +334,7 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
         '<td class="r num">' + f(x.vmin, M.dec) + at(x.ts_min) + '</td><td class="r num">' + f(x.vavg, M.dec) + '</td><td class="r num">' + f(x.vmax, M.dec) + at(x.ts_max) + '</td></tr>';
     }).join('');
     var polls = n.polls.map(function (p) {
-      return '<span class="pill ' + (p.ok ? 'ok' : 'down') + '" title="' + dhm(p.ts) + (p.attempts > 1 ? ', попыток: ' + p.attempts : '') + '"><i>' + (p.ok ? '✓' : '✕') + '</i>' + dhm(p.ts) + (p.ok ? ' · ' + (p.rtt_ms / 1000).toFixed(1) + ' с' : ' · ' + esc(p.error || 'нет ответа')) + (p.attempts > 1 ? ' · ×' + p.attempts : '') + '</span>';
+      return '<span class="pill ' + (p.ok ? 'ok' : 'down') + '" title="' + dhm(p.ts) + (p.attempts > 1 ? ', попыток: ' + p.attempts : '') + (p.ok && p.error ? ' · ' + esc(p.error) : '') + '"><i>' + (p.ok ? '✓' : '✕') + '</i>' + dhm(p.ts) + (p.ok ? ' · ' + (p.rtt_ms / 1000).toFixed(1) + ' с' : ' · ' + esc(p.error || 'нет ответа')) + (p.attempts > 1 ? ' · ×' + p.attempts : '') + '</span>';
     }).join(' ');
     det.innerHTML = '<header style="padding-bottom:10px"><div class="detail-head" style="--nc:' + col + '"><h2 style="display:flex;align-items:center;gap:8px;font-size:18px"><span class="dot"></span>' + esc(n.name) + '</h2>' +
       '<span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span>' +
