@@ -427,7 +427,7 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
     }).join(' ');
     det.innerHTML = '<header style="padding-bottom:10px"><div class="detail-head" style="--nc:' + col + '"><h2 style="display:flex;align-items:center;gap:8px;font-size:18px"><span class="dot"></span>' + esc(n.name) + '</h2>' +
       '<span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span>' +
-      '<span class="muted">маршрут из контактов бота: <span class="path">' + pathStr(n) + '</span></span></div>' +
+      '<span class="muted">маршрут на момент последнего опроса: <span class="path">' + pathStr(n) + '</span></span></div>' +
       '<span class="muted">период: ' + RLABEL[range] + '</span></header>' +
       '<div class="scroll" style="padding:0 4px"><table><thead><tr><th>Показатель</th><th class="r">Сейчас</th><th class="r">Мин</th><th class="r">Среднее</th><th class="r">Макс</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<div style="padding:10px 16px 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="muted" style="margin-right:4px">Последние опросы:</span>' + (polls || '<span class="muted">пока не было</span>') + '</div>' +

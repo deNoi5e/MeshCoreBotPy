@@ -38,6 +38,9 @@ _FIRST_POLL_DELAY_SECONDS = 30.0
 _RESPONSE_TIMEOUT_SECONDS = 10
 # Соседние запросы к одной ноде (статус, затем телеметрия) — с паузой.
 _BETWEEN_REQUESTS_SECONDS = 2.0
+# После опроса — столько секунд ждём, пока прошивка пришлёт PATH_UPDATE и библиотека обновит
+# контакт: путь пишется в базу уже после ответа (ответ, пришедший flood'ом, меняет маршрут).
+_PATH_SETTLE_SECONDS = 1.5
 # Сколько подряд неудачных опросов считается «нода пропала».
 _OFFLINE_AFTER_FAILED_POLLS = 2
 
@@ -269,6 +272,30 @@ def _contact_path(contact: dict) -> tuple[int | None, str | None]:
     return path_len, contact.get("out_path") or ""
 
 
+async def _path_after(mc, node_name: str, contact: dict, before: tuple[int | None, str | None]
+                      ) -> tuple[int | None, str | None]:
+    """Маршрут до ноды после опроса, а не до него.
+
+    Нода сама перестраивает сохранённый путь по ответам (ответ, пришедший flood'ом, даёт новый
+    путь, а при неудаче с прямым маршрутом он сбрасывается), и приложение, сидящее на той же ноде,
+    меняет его тоже. Контакт в кеше библиотеки обновляется на месте по событию PATH_UPDATE
+    (`_contact_change` → `ensure_contacts`), поэтому после короткой паузы читаем его заново.
+    Изменение за время опроса пишется в лог.
+    """
+    await asyncio.sleep(_PATH_SETTLE_SECONDS)
+    fresh = mc.get_contact_by_name(node_name) or contact
+    after = _contact_path(fresh)
+    if after != before:
+        logger.info(f"📡 Телеметрия {node_name}: маршрут изменился за время опроса: "
+                    f"{_path_text(before)} → {_path_text(after)}")
+    return after
+
+
+def _path_text(path: tuple[int | None, str | None]) -> str:
+    path_len, path_hex = path
+    return f"{path_len} хоп., {path_hex}" if path_len is not None else "пути нет (flood)"
+
+
 async def _fetch(mc, contact: dict, what: str) -> tuple[dict | list | None, str | None, int | None]:
     """Один запрос к ноде: `what` — "status" или "telemetry".
 
@@ -318,8 +345,8 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
                    cfg["low_battery_v"])
         return False
 
-    path_len, path_hex = _contact_path(contact)
-    path_text = f"{path_len} хоп., {path_hex}" if path_len is not None else "пути нет (flood)"
+    path_before = _contact_path(contact)
+    path_text = _path_text(path_before)
     name, delay = node["name"], cfg["retry_delay_seconds"]
     attempts = 1 + cfg["retries"]
     error = "нет ответа"
@@ -347,10 +374,12 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
                     note = f"нет части «{missing}»: {why_extra}"
                     logger.warning(f"📡 Телеметрия {name}: и после повтора нет части «{missing}» ({why_extra})")
             readings = {**_status_readings(status or {}), **_lpp_readings(lpp)}
-            store_poll(db, node, int(time.time()), readings, rtt, attempt, path_len, path_hex, note,
+            ts = int(time.time())
+            path_len, path_hex = await _path_after(mc, name, contact, path_before)
+            store_poll(db, node, ts, readings, rtt, attempt, path_len, path_hex, note,
                        cfg["low_battery_v"])
             got = ("статус" if status else "") + (" + " if status and lpp else "") + ("телеметрия" if lpp else "")
-            logger.info(f"📡 Телеметрия {name}: {got}, попытка {attempt}/{attempts}, путь {path_text}, "
+            logger.info(f"📡 Телеметрия {name}: {got}, попытка {attempt}/{attempts}, путь {_path_text((path_len, path_hex))}, "
                         f"{readings.get('batt_v', float('nan')):.2f} В, "
                         f"{readings.get('temp_c', float('nan')):.1f} °C")
             return True
@@ -360,7 +389,9 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
                            f"{error}; повтор через {delay:g} с")
             await asyncio.sleep(delay)
     logger.warning(f"📡 Телеметрия {name}: нет ответа после {attempts} попыток — {error}")
-    store_poll(db, node, int(time.time()), None, None, attempts, path_len, path_hex, error, cfg["low_battery_v"])
+    ts = int(time.time())
+    path_len, path_hex = await _path_after(mc, name, contact, path_before)
+    store_poll(db, node, ts, None, None, attempts, path_len, path_hex, error, cfg["low_battery_v"])
     return False
 
 
