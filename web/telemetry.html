@@ -77,6 +77,9 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
 .chart-card .ct { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }
 .chart-card .now { font-size: 13px; color: var(--ink2); }
 .chart-card .now b { color: var(--ink); font-weight: 650; font-size: 16px; }
+.mm { display: block; font-size: 11px; line-height: 1.3; color: var(--ink2); white-space: nowrap; }
+.mm2 { font-size: 12px; color: var(--ink2); margin-bottom: 4px; }
+.mm2 b { color: var(--ink); font-weight: 650; }
 .chart { position: relative; height: 190px; touch-action: pan-y; }
 .chart svg { display: block; overflow: visible; }
 .chart text { font-family: var(--font); font-size: 11px; fill: var(--ink2); }
@@ -116,7 +119,7 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
   <div class="note" id="note" hidden role="status"></div>
 
   <section class="card" aria-labelledby="h-nodes">
-    <header><h2 id="h-nodes">Ноды</h2><span class="muted">нажмите на строку, чтобы открыть подробности</span></header>
+    <header><h2 id="h-nodes">Ноды</h2><span class="muted">под значением — мин … макс за выбранный период · нажмите на строку, чтобы открыть подробности</span></header>
     <div class="scroll"><table id="nodeTable"></table></div>
   </section>
 
@@ -173,6 +176,12 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
   };
   function isLow(v) { return v != null && v < 3.5; }
   function lastVal(ser) { return ser && ser.length ? ser[ser.length - 1][1] : null; }
+  /* «мин … макс» параметра за выбранный период; пусто, если за период нет значений */
+  function mm(n, k) {
+    var s = n.stats[k];
+    return s && s.vmin != null ? f(s.vmin, META[k].dec) + ' … ' + f(s.vmax, META[k].dec) : '';
+  }
+  function mmLine(n, k) { var t = mm(n, k); return t ? '<span class="mm" title="мин … макс за ' + RLABEL[range] + '">' + t + '</span>' : ''; }
   function intervalText() { return INTERVAL % 3600 === 0 ? (INTERVAL / 3600 === 1 ? 'час' : INTERVAL / 3600 + ' ч') : Math.round(INTERVAL / 60) + ' мин'; }
 
   function spark(pts, color) {
@@ -197,9 +206,9 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
       h += '<tr class="node" data-i="' + i + '" aria-selected="' + (i === selected) + '" style="--nc:' + COLORS[i % COLORS.length] + '">' +
         '<td><button class="namebtn" data-i="' + i + '"><span class="dot"></span>' + esc(n.name) + '</button><div class="muted" style="font-size:12px;margin-left:18px">' + esc(ROLE[n.role] || '') + '</div></td>' +
         '<td><span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span></td>' +
-        '<td><span class="cellv"><span class="num" style="min-width:3.2em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
-        '<td class="r num">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + '</td>' +
-        '<td class="r num">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + '</td>' +
+        '<td><span class="cellv"><span class="num" style="min-width:5.4em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + mmLine(n, 'batt_v') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
+        '<td class="r num">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + mmLine(n, 'temp_c') + '</td>' +
+        '<td class="r num">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + '</td>' +
         '<td class="r num">' + (n.latest.uptime_s == null ? '—' : dur(n.latest.uptime_s)) + '</td>' +
         '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
         '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) : 'ни разу') + '</td></tr>';
@@ -338,7 +347,8 @@ tbody tr.node[aria-selected="true"] { background: var(--hover); box-shadow: inse
     CHARTS.forEach(function (k) {
       var M = META[k], nowv = k === 'rx_pph' ? lastVal(n.series.rx_pph) : n.latest[k], card = document.createElement('div');
       card.className = 'card chart-card';
-      card.innerHTML = '<div class="ct"><h2>' + M.title + ', ' + M.unit + '</h2><span class="now">сейчас <b class="num">' + f(nowv, M.dec) + '</b></span></div><div class="chart" data-k="' + k + '"></div>';
+      var x = n.stats[k], range_ = x && x.vmin != null ? '<div class="mm2 num">мин <b>' + f(x.vmin, M.dec) + '</b> · среднее <b>' + f(x.vavg, M.dec) + '</b> · макс <b>' + f(x.vmax, M.dec) + '</b> <span class="muted">за ' + RLABEL[range] + '</span></div>' : '';
+      card.innerHTML = '<div class="ct"><h2>' + M.title + ', ' + M.unit + '</h2><span class="now">сейчас <b class="num">' + f(nowv, M.dec) + '</b></span></div>' + range_ + '<div class="chart" data-k="' + k + '"></div>';
       host.appendChild(card);
     });
     drawDetailCharts();
