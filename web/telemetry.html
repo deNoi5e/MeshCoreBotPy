@@ -141,6 +141,8 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
       <div class="seg" role="group" aria-label="Метрика сравнения" id="cmpSeg">
         <button data-m="batt_v" aria-pressed="true">Напряжение</button>
         <button data-m="temp_c" aria-pressed="false">Температура</button>
+        <button data-m="noise_floor" aria-pressed="false">Шум</button>
+        <button data-m="rx_pph" aria-pressed="false">Пакеты/ч</button>
       </div>
     </header>
     <div class="legend" id="cmpLegend"></div>
@@ -161,7 +163,7 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
   var COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
   var RSEC = { '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400, '90d': 90 * 86400 };
   var RLABEL = { '24h': '24 часа', '7d': '7 дней', '30d': '30 дней', '90d': '90 дней' };
-  var range = '7d', selected = 0, cmpMetric = 'batt_v', hidden = { batt_v: {}, temp_c: {} };
+  var range = '7d', selected = 0, cmpMetric = 'batt_v', hidden = { batt_v: {}, temp_c: {}, noise_floor: {}, rx_pph: {} };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
