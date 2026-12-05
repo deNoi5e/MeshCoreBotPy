@@ -95,6 +95,7 @@ _MAX_FRAME = 300             # как в библиотеке meshcore: боль
 _RESPONSE_TIMEOUT = 8.0      # ожидание следующего кадра ответа от ноды, с
 _INIT_TIMEOUT = 3.0          # то же для команд инициализации
 _INIT_ATTEMPTS = 3           # на Linux первая команда после открытия порта бывает потеряна
+_UPSTREAM_MAX_TIMEOUTS = 3   # столько команд подряд без ответа — нода зависла, порт переоткрываем
 _DRAIN_POLL_SECONDS = 10.0   # страховка на случай потерянного push MESSAGES_WAITING
 _DRAIN_LIMIT = 200           # не больше сообщений за один проход (защита от зацикливания)
 _SLOT_QUEUE_LIMIT = 200      # сообщений на слот, как у офлайн-очереди ноды
@@ -236,6 +237,12 @@ class SerialUpstream:
     async def close(self) -> None:
         # Свой disconnect_callback при штатном закрытии не нужен.
         self._cx.set_disconnect_callback(None)
+        # transport.close() ждёт, пока уйдёт буфер записи, а у зависшей ноды он не уходит никогда:
+        # транспорт остаётся в цикле событий и крутит write() вхолостую (100% CPU, 05.12.2026).
+        # abort() бросает буфер и закрывает порт сразу.
+        transport = self._cx.transport
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
         await self._cx.disconnect()
 
 
@@ -331,6 +338,7 @@ class Mux:
         self._drain_event: Optional[asyncio.Event] = None
         self._device_info: Optional[bytes] = None
         self._node_name: Optional[bytes] = None
+        self._silent = 0   # сколько команд подряд нода оставила без ответа (сторож зависания)
         self.server: Optional[asyncio.AbstractServer] = None
 
     # ---- жизненный цикл ----
@@ -370,6 +378,7 @@ class Mux:
         self._jobs = asyncio.Queue()
         self._responses = None
         self._drain_event = asyncio.Event()
+        self._silent = 0
         tasks: list[asyncio.Task] = []
         try:
             await upstream.connect(self._on_upstream_frame, self._on_upstream_lost)
@@ -517,7 +526,13 @@ class Mux:
                     frame = await asyncio.wait_for(self._responses.get(), job.timeout)
                 except asyncio.TimeoutError:
                     logger.warning(f"⚠️  Нода не ответила на команду {cmd} за {job.timeout:.0f} с")
+                    self._silent += 1
+                    if self._silent >= _UPSTREAM_MAX_TIMEOUTS:
+                        # Нода зависла (USB-CDC перестал принимать данные, прошивка встала): порт без
+                        # переоткрытия не оживёт, а клиенты так и будут получать ERROR на каждую команду.
+                        await self._on_upstream_lost(f"нода молчит, команд подряд без ответа: {self._silent}")
                     return False
+                self._silent = 0
                 job.frames.append(frame)
                 if frame[0] == RESP_SELF_INFO and len(frame) > _SELF_INFO_NAME_OFFSET:
                     self._node_name = frame[_SELF_INFO_NAME_OFFSET:].rstrip(b"\0")

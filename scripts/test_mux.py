@@ -60,6 +60,7 @@ class FakeNode:
         self.sessions = 0
         self.count: dict[int, int] = {}
         self.silent_cmd = 99          # на эту команду нода молчит (проверка таймаута)
+        self.mute = False             # нода молчит на любую команду (зависание: проверка сторожа)
         self.fail_chan = False        # отправку в канал нода отклоняет (ERROR)
         self.fail_cmd = None          # эту команду нода отклоняет (ERROR)
         self.up = None
@@ -95,6 +96,8 @@ class FakeUpstream:
     def _handle(self, frame: bytes) -> None:
         node, cmd = self.node, frame[0]
         node.count[cmd] = node.count.get(cmd, 0) + 1
+        if node.mute:
+            return
         if cmd == 1:
             node.proto_ver = frame[1]
             self.emit(bytes([5, 1, 20, 22]) + bytes(32) + bytes(8) + bytes([0, 0, 0, 0])
@@ -466,7 +469,22 @@ async def main() -> None:
           str(denied_msgs[-2:]))
     logging.getLogger("core.mcmux").removeHandler(capture)
 
-    await app3.close()
+    print("12. Сторож: нода зависла и молчит на всё — порт переоткрывается")
+    # Одно молчание (шаг 6) сессию не рвёт; _UPSTREAM_MAX_TIMEOUTS подряд — рвёт.
+    sessions = node.sessions
+    node.mute = True
+    for _ in range(mcmux._UPSTREAM_MAX_TIMEOUTS):
+        await app3.request(bytes([5]), timeout=3)
+    check("клиенты отключены вместе с сессией", await wait_for(app3.closed.is_set, 3))
+    node.mute = False
+    check("мультиплексор открыл новую сессию с нодой",
+          await wait_for(lambda: node.sessions == sessions + 1 and mux._ready, 5))
+    app4 = await RawClient.open(port)
+    f = await app4.request(bytes([5]))
+    check("после переоткрытия нода отвечает", f[0] == 9, str(f))
+    check("счётчик молчания сброшен", mux._silent == 0, str(mux._silent))
+    await app4.close()
+
     await bot2.disconnect()
     mux_task.cancel()
     await asyncio.gather(mux_task, return_exceptions=True)
