@@ -233,6 +233,12 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
     var s = lsGet('tele.sort'), o = lsGet('tele.order');
     if (s && typeof s.key === 'string' && (s.dir === 1 || s.dir === -1)) SORT = s;
     if (Array.isArray(o)) ORDER = o;
+    /* период — тоже из localStorage: после F5 остаётся выбранный, а не «7 дней» */
+    var r = lsGet('tele.range');
+    if (typeof r === 'string' && RSEC[r]) {
+      range = r;
+      document.querySelectorAll('#rangeSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-r') === r); });
+    }
   })();
   var COLS = [
     { key: 'name', label: 'Нода' }, { key: 'status', label: 'Состояние' }, { key: 'batt_v', label: 'Батарея, 7 д' },
@@ -505,7 +511,7 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
     var t = e.target.closest('button, tr.node');
     if (!t || !D) return;
     if (t.closest('#rangeSeg')) {
-      range = t.getAttribute('data-r');
+      range = t.getAttribute('data-r'); lsSet('tele.range', range);
       document.querySelectorAll('#rangeSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b === t); });
       load();
     } else if (t.closest('#cmpSeg')) {
