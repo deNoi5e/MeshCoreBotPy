@@ -14,7 +14,8 @@ from dotenv import load_dotenv
 from meshcore import MeshCore, SerialConnection, TCPConnection, events
 
 from core.botver import BOT_VERSION, deployed_at
-from core.commands import dispatch, is_unaddressed
+from core.blacklist import BLACKLIST_REPLY, is_blacklisted, parse_blacklist
+from core.commands import dispatch, is_command, is_unaddressed
 from core.echo import send_until_heard, track_own_sends
 from core.contacts import (
     contacts_cleanup_scheduler,
@@ -410,6 +411,9 @@ def load_settings():
         # сессии и затем с интервалом. Избранные не трогаются.
         "contacts_cleanup": _contacts_cleanup_settings(),
         "telemetry": _telemetry_settings(),
+        # Блэклист нод: маски имён через запятую (`Wan*`, `?` — один символ, без учёта
+        # регистра). Таким нодам бот на команды отвечает отказом. Пусто — блэклиста нет.
+        "blacklist": parse_blacklist(os.environ.get("BLACKLIST_NODES", "")),
         # Канал, куда сообщать о каждом новом контакте на ноде. Не задан — не сообщать.
         "contacts_new_channel_idx": (int(os.environ["CONTACTS_NEW_CHANNEL_IDX"])
                                      if os.environ.get("CONTACTS_NEW_CHANNEL_IDX", "").strip()
@@ -796,7 +800,21 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
 
             logger.info(f"📬 От {source_name}: '{text}'")
 
-            if not is_channel:
+            # Блэклист: имя в канале — из текста «Имя: …», в личке — из контакта по ключу.
+            # Отказ — только на команды: обычную болтовню бот и так не комментирует.
+            blacklisted = False
+            blacklist = config.get("blacklist")
+            if blacklist and is_command(text):
+                if is_channel:
+                    who = sender
+                else:
+                    contact = mc.get_contact_by_key_prefix(source_key)
+                    who = (contact or {}).get("adv_name") or ""
+                blacklisted = is_blacklisted(who, blacklist)
+                if blacklisted:
+                    logger.info(f"   🚫 «{who}» в блэклисте, команда не выполняется: '{text}'")
+
+            if not is_channel and not blacklisted:
                 try:
                     await mc.commands.send_msg(source_key, "")
                     logger.info("   ✅ Подтверждение отправлено")
@@ -804,16 +822,19 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
                     logger.error(f"   ⚠️  Ошибка отправки ACK: {e}")
 
             hops = 0 if path_len == 255 else path_len
-            response_all = await dispatch(
-                text,
-                hops=hops,
-                route_data=route_data,
-                weather_api_key=config["openweathermap_api_key"],
-                config=config,
-                mc=mc,
-                sender_key="" if is_channel else source_key,
-                sender_name=sender if is_channel else "",
-            )
+            if blacklisted:
+                response_all = BLACKLIST_REPLY
+            else:
+                response_all = await dispatch(
+                    text,
+                    hops=hops,
+                    route_data=route_data,
+                    weather_api_key=config["openweathermap_api_key"],
+                    config=config,
+                    mc=mc,
+                    sender_key="" if is_channel else source_key,
+                    sender_name=sender if is_channel else "",
+                )
 
             if response_all is not None:
                 response_all = to_lat(response_all)

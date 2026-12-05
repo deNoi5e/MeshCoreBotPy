@@ -457,6 +457,14 @@ PHRASES: dict[str, str] = {
 }
 
 
+def is_command(text: str) -> bool:
+    """Бот распознает текст как команду или фразу (то есть собирается отвечать)."""
+    if " ".join(text.lower().split()) in PHRASES:
+        return True
+    parts = text.split(None, 1)
+    return bool(parts) and parts[0] in COMMANDS
+
+
 async def dispatch(text: str, *, hops: int, route_data: dict | None,
                    weather_api_key: str, config: dict, mc: Any,
                    sender_key: str = "", sender_name: str = "") -> str | None:
