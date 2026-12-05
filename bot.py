@@ -25,6 +25,7 @@ from core.contacts import (
 from core.moon import OMSK_LAT, OMSK_LON
 from core.msgsplit import split_msg, str_byte_len
 from core.telemetry import telemetry_scheduler
+from core.telemetry_settings import MIN_INTERVAL_SECONDS
 from core.traffic import traffic_broadcast_scheduler
 from core.uvb76 import uvb76_broadcast_scheduler
 from core.versions import SOURCES as versions_sources, versions_broadcast_scheduler
@@ -291,7 +292,7 @@ def _uvb76_daily_time() -> tuple[int, int] | None:
 
 TELEMETRY_INTERVAL_DEFAULT = "1h"
 # Чаще не опрашиваем: каждый опрос — несколько пакетов в общем эфире.
-TELEMETRY_MIN_INTERVAL_SECONDS = 10 * 60
+TELEMETRY_MIN_INTERVAL_SECONDS = MIN_INTERVAL_SECONDS
 
 
 def _telemetry_settings() -> dict:
@@ -300,7 +301,8 @@ def _telemetry_settings() -> dict:
     `TELEMETRY_NODES` — имена нод через запятую, как в контактах бота; пусто —
     опрос выключен. `TELEMETRY_INTERVAL` — `30m`/`1h`/`2h` (по умолчанию час, меньше
     10 минут зажимается до 10, 0 — выключить). Нечитаемое значение — умолчание
-    с предупреждением.
+    с предупреждением. Это значения «по умолчанию»: то, что сохранено с веб-страницы
+    (таблица `setting` в базе телеметрии), приоритетнее и применяется на лету.
     """
     def non_negative_number(name: str, default: float) -> float:
         raw = os.environ.get(name)

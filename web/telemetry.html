@@ -109,6 +109,26 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
 .ev { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 800; }
 .ev.reboot { background: #6a4ce2; } .ev.offline { background: var(--crit); } .ev.online { background: var(--good); } .ev.low_battery { background: #b57d00; }
 .foot { color: var(--ink2); font-size: 12px; }
+.tools { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.btn { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.btn:hover { background: var(--hover); }
+.btn.primary { background: var(--s1); border-color: var(--s1); color: #fff; font-weight: 650; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn:disabled { opacity: .5; cursor: default; }
+dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px; padding: 0; width: min(520px, calc(100vw - 24px)); box-shadow: 0 12px 40px rgba(0,0,0,.28); }
+dialog::backdrop { background: rgba(0,0,0,.4); }
+dialog form { padding: 18px 20px 16px; display: grid; gap: 14px; }
+dialog label { display: grid; gap: 4px; font-weight: 600; }
+dialog label .muted { font-weight: 400; font-size: 12px; }
+dialog textarea, dialog select { font: inherit; color: var(--ink); background: var(--plane); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; width: 100%; }
+dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
+.setstates { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 13px; }
+.setstates li { display: flex; gap: 8px; align-items: baseline; }
+.setstates .st { font-size: 12px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.setstates .st.found { background: var(--tint-good); } .setstates .st.not_found { background: var(--tint-crit); } .setstates .st.pending { background: var(--hover); }
+.setmsg { min-height: 1.4em; font-size: 13px; }
+.setmsg.err { color: var(--crit); }
+.setbtns { display: flex; gap: 8px; justify-content: flex-end; }
 @media (max-width: 640px) { .events li { grid-template-columns: 22px 1fr; } .events li .d1, .events li .d2, .events li .d3 { grid-column: 2; } }
 </style>
 </head>
@@ -119,11 +139,14 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
       <h1>Телеметрия нод</h1>
       <div class="sub" id="sub">загрузка…</div>
     </div>
-    <div class="seg" role="group" aria-label="Период" id="rangeSeg">
-      <button data-r="24h" aria-pressed="false">24 часа</button>
-      <button data-r="7d" aria-pressed="true">7 дней</button>
-      <button data-r="30d" aria-pressed="false">30 дней</button>
-      <button data-r="90d" aria-pressed="false">90 дней</button>
+    <div class="tools">
+      <button type="button" class="btn" id="setOpen" title="Какие ноды опрашивать и как часто">⚙ Настройки опроса</button>
+      <div class="seg" role="group" aria-label="Период" id="rangeSeg">
+        <button data-r="24h" aria-pressed="false">24 часа</button>
+        <button data-r="7d" aria-pressed="true">7 дней</button>
+        <button data-r="30d" aria-pressed="false">30 дней</button>
+        <button data-r="90d" aria-pressed="false">90 дней</button>
+      </div>
     </div>
   </div>
 
@@ -156,6 +179,27 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
 
   <div class="foot" id="foot"></div>
 </div>
+
+<dialog id="setDlg" aria-labelledby="setTitle">
+  <form method="dialog" id="setForm" autocomplete="off">
+    <h2 id="setTitle" style="font-size:17px">Настройки опроса</h2>
+    <label>Ноды
+      <textarea id="setNodes" spellcheck="false" placeholder="по одной ноде на строку"></textarea>
+      <span class="muted">Имя ровно как в контактах бота, включая значки и регистр. Убранная нода перестаёт опрашиваться, её история сохраняется.</span>
+    </label>
+    <ul class="setstates" id="setStates"></ul>
+    <label>Как часто опрашивать каждую ноду
+      <select id="setInterval"></select>
+      <span class="muted" id="setHint"></span>
+    </label>
+    <div class="muted" id="setSrc" style="font-size:12px"></div>
+    <div class="setmsg" id="setMsg" role="status"></div>
+    <div class="setbtns">
+      <button type="button" class="btn" id="setCancel">Закрыть</button>
+      <button type="submit" class="btn primary" id="setSave">Сохранить</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 (function () {
@@ -487,10 +531,10 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
     var note = $('note');
     if (!D.nodes.length) {
       note.hidden = false;
-      note.textContent = 'Данных пока нет. Бот создаёт базу при запуске и опрашивает ноды из TELEMETRY_NODES; первые значения появятся через минуту-две после старта.';
+      note.textContent = 'Данных пока нет. Бот создаёт базу при запуске и опрашивает ноды из списка (кнопка «Настройки опроса» или TELEMETRY_NODES); первые значения появятся через минуту-две после старта.';
     } else { note.hidden = true; }
     if (selected >= D.nodes.length) selected = 0;
-    $('sub').textContent = 'Омск, UTC+' + TZ + ' · данные на ' + dhm(NOW) + ' · опрос раз в ' + intervalText();
+    $('sub').textContent = 'Омск, UTC+' + TZ + ' · данные на ' + dhm(NOW) + ' · ' + (INTERVAL ? 'опрос раз в ' + intervalText() : 'опрос выключен');
     $('foot').textContent = BUCKET ? 'Ряды за ' + RLABEL[range] + ' укрупнены: точка — среднее за ' + BUCKET / 3600 + ' ч, полоса — мин и макс. Время по Омску (UTC+' + TZ + ').' : 'Время по Омску (UTC+' + TZ + '). Цвет ноды одинаков во всех графиках.';
     renderTable(); renderDetail(); renderCompare(); renderEvents();
   }
@@ -562,6 +606,88 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
     if (!g || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
     e.preventDefault(); moveBy(+g.getAttribute('data-grip'), e.key === 'ArrowUp' ? -1 : 1);
   });
+  /* настройки опроса: список нод и интервал (сохраняются на сервере, бот применяет их сам за ~15 с) */
+  var SET = null, setTimer = null;
+  var PRESETS = [[600, '10 минут'], [900, '15 минут'], [1200, '20 минут'], [1800, '30 минут'], [3600, '1 час'],
+                 [7200, '2 часа'], [10800, '3 часа'], [21600, '6 часов'], [43200, '12 часов'], [86400, '24 часа'], [0, 'Выключен']];
+  var STATE_TEXT = { found: 'найдена в контактах', not_found: 'нет в контактах — проверьте имя', pending: 'ждёт применения ботом' };
+  function secText(s) { return s % 3600 === 0 ? s / 3600 + ' ч' : s % 60 === 0 ? s / 60 + ' мин' : s + ' с'; }
+  function setMsg(text, err) { var m = $('setMsg'); m.textContent = text || ''; m.className = 'setmsg' + (err ? ' err' : ''); }
+  function parseNodes() {
+    var seen = {}, out = [];
+    $('setNodes').value.split(/\r?\n/).forEach(function (l) {
+      var n = l.trim(), k = n.toLowerCase();
+      if (n && !seen[k]) { seen[k] = 1; out.push(n); }
+    });
+    return out;
+  }
+  function renderStates() {
+    $('setStates').innerHTML = SET.nodes.map(function (n) {
+      return '<li><span class="st ' + n.state + '">' + STATE_TEXT[n.state] + '</span><span>' + esc(n.name) + '</span></li>';
+    }).join('');
+    $('setSrc').textContent = SET.nodes_source === 'db' || SET.interval_source === 'db'
+      ? 'Сохранено со страницы' + (SET.updated_at ? ' (' + dhm(SET.updated_at) + ')' : '') + ' — приоритетнее, чем TELEMETRY_NODES и TELEMETRY_INTERVAL в .env.'
+      : 'Пока показаны значения из .env (TELEMETRY_NODES, TELEMETRY_INTERVAL); после сохранения действуют сохранённые.';
+  }
+  function updateHint() {
+    var sel = +$('setInterval').value, n = parseNodes().length, cycle = n * SET.min_gap_s, h = $('setHint');
+    if (!sel) { h.textContent = 'Опрос выключен — ноды не опрашиваются, история остаётся.'; return; }
+    h.textContent = 'Между опросами разных нод пауза не меньше ' + secText(SET.min_gap_s) + (n ? ': круг по ' + n + ' нодам займёт не меньше ' + secText(Math.round(cycle)) + '.' : '.');
+    if (n && cycle > sel) h.textContent += ' Это больше интервала — реально ноды будут опрашиваться реже заданного.';
+  }
+  function fillSettings() {
+    $('setNodes').value = SET.nodes.map(function (n) { return n.name; }).join('\n');
+    var sel = $('setInterval'), opts = PRESETS.slice();
+    if (!opts.some(function (p) { return p[0] === SET.interval_s; })) {
+      opts.push([SET.interval_s, secText(SET.interval_s) + ' (сейчас)']);
+      opts.sort(function (a, b) { return (a[0] || Infinity) - (b[0] || Infinity); });
+    }
+    sel.innerHTML = opts.map(function (p) { return '<option value="' + p[0] + '">' + esc(p[1]) + '</option>'; }).join('');
+    sel.value = String(SET.interval_s);
+    renderStates(); updateHint();
+  }
+  /* после сохранения несколько раз перечитываем настройки: бот отмечает, нашёл ли он ноды в контактах */
+  function watchStates(tries) {
+    clearTimeout(setTimer);
+    if (!$('setDlg').open || tries <= 0) return;
+    setTimer = setTimeout(function () {
+      fetch('api/settings', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (s) {
+        if (!s || !$('setDlg').open) return;
+        SET.nodes = s.nodes; renderStates();
+        if (s.nodes.some(function (n) { return n.state === 'pending'; })) watchStates(tries - 1);
+        else setMsg('Применено. Первый опрос новой ноды — в течение минуты-двух.');
+      }).catch(function () { /* повтор не нужен — это только подсказка */ });
+    }, 5000);
+  }
+  $('setOpen').addEventListener('click', function () {
+    setMsg(''); $('setSave').disabled = true;
+    fetch('api/settings', { cache: 'no-store' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (s) {
+      SET = s; fillSettings(); $('setSave').disabled = false;
+      if (!$('setDlg').open) $('setDlg').showModal();
+    }).catch(function (e) { alert('Не удалось загрузить настройки: ' + e.message); });
+  });
+  $('setCancel').addEventListener('click', function () { clearTimeout(setTimer); $('setDlg').close(); });
+  $('setDlg').addEventListener('close', function () { clearTimeout(setTimer); });
+  $('setNodes').addEventListener('input', updateHint);
+  $('setInterval').addEventListener('change', updateHint);
+  $('setForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var body = { nodes: parseNodes(), interval_s: +$('setInterval').value };
+    setMsg('Сохраняю…'); $('setSave').disabled = true;
+    fetch('api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; }); })
+      .then(function (s) {
+        SET = s; fillSettings();
+        setMsg('Сохранено. Бот применит настройки в течение ~15 секунд.');
+        watchStates(6); load();
+      })
+      .catch(function (err) { setMsg('Не сохранено: ' + err.message, true); })
+      .then(function () { $('setSave').disabled = false; });
+  });
+
   var rt;
   window.addEventListener('resize', function () { clearTimeout(rt); rt = setTimeout(function () { drawDetailCharts(); if (D) renderCompare(); }, 120); });
   load();

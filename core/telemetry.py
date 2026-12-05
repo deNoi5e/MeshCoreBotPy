@@ -14,7 +14,10 @@
 записывается удачным; в логе и в `poll.error` — причина, по которой части нет. Время следующего опроса берётся из базы, так
 что перезапуск бота не вызывает внеочередного опроса всех нод разом.
 
-Читает базу отдельный веб-сервис (`telemetry_web.py`, `core/telemetry_web.py`).
+Читает базу отдельный веб-сервис (`telemetry_web.py`, `core/telemetry_web.py`). Он же
+меняет список нод и интервал (таблица `setting`, `core/telemetry_settings.py`): бот
+перечитывает их каждые `_SETTINGS_CHECK_SECONDS`, а `TELEMETRY_NODES`/`TELEMETRY_INTERVAL`
+из `.env` действуют, пока в базе ничего не сохранено.
 """
 
 import asyncio
@@ -27,7 +30,12 @@ import time
 from meshcore.events import EventType
 from meshcore.packets import BinaryReqType
 
+from core import telemetry_settings
+
 logger = logging.getLogger(__name__)
+
+# Как часто планировщик заглядывает в таблицу `setting`: правка с веб-страницы применяется не позже.
+_SETTINGS_CHECK_SECONDS = 15.0
 
 # Разброс интервала между опросами одной ноды: ±10 %.
 _JITTER = 0.10
@@ -122,6 +130,7 @@ def open_db(path: str) -> sqlite3.Connection:
     db.execute("PRAGMA journal_mode = WAL")      # веб-сервис читает, пока бот пишет
     db.execute("PRAGMA synchronous = NORMAL")
     db.executescript(_SCHEMA)
+    telemetry_settings.ensure_table(db)
     db.executemany("INSERT OR IGNORE INTO metric (key, title, unit, kind, source) VALUES (?,?,?,?,?)",
                    _KNOWN_METRICS)
     db.commit()
@@ -161,8 +170,11 @@ def sync_nodes(db: sqlite3.Connection, mc, names: list[str]) -> list[dict]:
             db.execute("UPDATE node SET name = ?, pubkey = COALESCE(?, pubkey), role = COALESCE(?, role), enabled = 1 WHERE id = ?",
                        (name, pubkey, role, node_id))
         result.append({"id": node_id, "name": name})
-    placeholders = ",".join("?" * len(result)) or "NULL"
-    db.execute(f"UPDATE node SET enabled = 0 WHERE id NOT IN ({placeholders})", [n["id"] for n in result])
+    if result:
+        placeholders = ",".join("?" * len(result))
+        db.execute(f"UPDATE node SET enabled = 0 WHERE id NOT IN ({placeholders})", [n["id"] for n in result])
+    else:       # `NOT IN (NULL)` не истинно ни для одной строки — пустой список обрабатываем отдельно
+        db.execute("UPDATE node SET enabled = 0")
     db.commit()
     return result
 
@@ -411,25 +423,73 @@ def _initial_due(db: sqlite3.Connection, node: dict, interval: float, now: float
     return last + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
 
 
-async def telemetry_scheduler(mc, config: dict) -> None:
-    cfg = config["telemetry"]
-    names, interval = cfg["nodes"], cfg["interval_seconds"]
+def _interval_text(seconds: float) -> str:
+    if seconds % 3600 == 0:
+        return f"{seconds / 3600:g} ч"
+    return f"{seconds / 60:g} мин"
+
+
+def _apply_settings(db: sqlite3.Connection, mc, cfg: dict, settings: dict, old_due: dict,
+                    old_interval: int | None) -> tuple[list[dict], dict]:
+    """Приводит базу и расписание к действующим настройкам; возвращает (ноды, время следующего опроса).
+
+    Ноды, остававшиеся в списке, сохраняют своё время опроса (если интервал не менялся);
+    новым и всем при смене интервала время считается заново — по последнему опросу из базы,
+    так что правка не вызывает опроса всех нод разом (между опросами всё равно пауза min_gap).
+    """
+    names, interval = settings["nodes"], settings["interval_s"]
+    nodes = sync_nodes(db, mc, names)
     if not names or interval <= 0:
-        logger.info("📈 Опрос телеметрии отключён (TELEMETRY_NODES пуст или TELEMETRY_INTERVAL=0)")
-        return
+        logger.info(f"📈 Опрос телеметрии отключён: {'нод нет' if not names else 'интервал 0'} "
+                    f"(настройки — {'базы' if settings['nodes_source'] == 'db' or settings['interval_source'] == 'db' else '.env'})")
+        return nodes, {}
+    logger.info(f"📈 Опрос телеметрии: {', '.join(names)}; раз в {_interval_text(interval)} ±{_JITTER:.0%}, "
+                f"до {cfg['retries']} повторов с паузой {cfg['retry_delay_seconds']:g} с, "
+                f"пауза между нодами не меньше {cfg['min_gap_seconds']:g} с; база {cfg['db_path']}; "
+                f"список нод — из {'базы (веб)' if settings['nodes_source'] == 'db' else '.env'}, "
+                f"интервал — из {'базы (веб)' if settings['interval_source'] == 'db' else '.env'}")
+    now = time.time()
+    keep = old_interval == interval
+    due = {n["id"]: (old_due[n["id"]] if keep and n["id"] in old_due else _initial_due(db, n, interval, now))
+           for n in nodes}
+    return nodes, due
+
+
+async def telemetry_scheduler(mc, config: dict) -> None:
+    """Опрашивает ноды по расписанию; список нод и интервал — из базы (правятся с веб-страницы), иначе из .env.
+
+    Настройки перечитываются каждые `_SETTINGS_CHECK_SECONDS`, поэтому планировщик работает
+    всегда — и когда опрос выключен: его можно включить с веб-страницы без перезапуска.
+    """
+    cfg = config["telemetry"]
     db = open_db(cfg["db_path"])
     try:
-        nodes = sync_nodes(db, mc, names)
-        logger.info(f"📈 Опрос телеметрии: {', '.join(names)}; раз в {interval / 3600:g} ч ±{_JITTER:.0%}, "
-                    f"до {cfg['retries']} повторов с паузой {cfg['retry_delay_seconds']:g} с, "
-                    f"пауза между нодами не меньше {cfg['min_gap_seconds']:g} с; база {cfg['db_path']}")
-        now = time.time()
-        due = {n["id"]: _initial_due(db, n, interval, now) for n in nodes}
+        applied: tuple | None = None
+        nodes: list[dict] = []
+        due: dict[int, float] = {}
+        interval = 0
         last_end = 0.0
         while True:
+            try:
+                settings = telemetry_settings.effective(db, cfg["nodes"], cfg["interval_seconds"])
+            except sqlite3.Error as e:
+                logger.warning(f"⚠️  Не прочитать настройки телеметрии из базы: {e!r} — оставляю прежние")
+                settings = None
+            if settings is not None and (tuple(settings["nodes"]), settings["interval_s"]) != applied:
+                if applied is not None:
+                    logger.info("📈 Настройки телеметрии изменены — применяю")
+                nodes, due = _apply_settings(db, mc, cfg, settings, due, interval if applied else None)
+                interval = settings["interval_s"]
+                applied = (tuple(settings["nodes"]), interval)
+            if not nodes or interval <= 0:
+                await asyncio.sleep(_SETTINGS_CHECK_SECONDS)
+                continue
             node = min(nodes, key=lambda n: due[n["id"]])
             wait = max(due[node["id"]] - time.time(), last_end + cfg["min_gap_seconds"] - time.time(), 0.0)
-            await asyncio.sleep(wait)
+            if wait > 0:
+                # Ждём не дольше периода проверки настроек и пересчитываем: нода могла пропасть из списка.
+                await asyncio.sleep(min(wait, _SETTINGS_CHECK_SECONDS))
+                continue
             try:
                 await poll_node(mc, db, node, cfg)
             except asyncio.CancelledError:
