@@ -437,6 +437,10 @@ COMMANDS: dict[str, Callable[..., Coroutine]] = {
     "/test3": _test3,
     "/weather2": _weather2,
     "/nudes": _nudes,
+    "/nude": _nudes,
+    "/noodes": _nudes,
+    "/noode": _nudes,
+    "/титюшки": _nudes,
 }
 
 # Команды, ответ на которые в канале уходит без обращения «@[отправитель]»:
