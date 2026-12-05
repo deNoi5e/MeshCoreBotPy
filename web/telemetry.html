@@ -347,12 +347,16 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
         '<td><span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span></td>' +
         '<td><span class="cellv"><span class="num" style="min-width:5.4em;display:inline-block">' + (v == null ? '—' : f(v, 2) + ' В') + mmLine(n, 'batt_v') + '</span>' + spark(n.spark, COLORS[i % COLORS.length]) + (isLow(v) ? '<span class="lowbat">▼ низкий</span>' : '') + '</span></td>' +
         '<td class="r num' + oldCls(n, 'temp_c') + '">' + (n.latest.temp_c == null ? '—' : f(n.latest.temp_c, 1) + ' °C') + mmLine(n, 'temp_c') + staleTag(n, 'temp_c') + '</td>' +
-        '<td class="r num' + oldCls(n, 'noise_floor') + '">' + (n.latest.noise_floor == null ? '—' : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + staleTag(n, 'noise_floor') + '</td>' +
-        '<td class="r num' + oldCls(n, 'uptime_s') + '">' + (n.latest.uptime_s == null ? '—' : dur(n.latest.uptime_s)) + staleTag(n, 'uptime_s') + '</td>' +
+        '<td class="r num' + oldCls(n, 'noise_floor') + '">' + (n.latest.noise_floor == null ? noData(n) : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + staleTag(n, 'noise_floor') + '</td>' +
+        '<td class="r num' + oldCls(n, 'uptime_s') + '">' + (n.latest.uptime_s == null ? noData(n) : dur(n.latest.uptime_s)) + staleTag(n, 'uptime_s') + '</td>' +
         '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
         '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</td></tr>';
     });
     $('nodeTable').innerHTML = h + '</tbody>';
+  }
+  /* Шум и аптайм приходят только в ответе на запрос статуса, а companion-нода его удалённо не отдаёт — это не сбой */
+  function noData(n) {
+    return n.role === 'companion' ? '<span class="muted" title="Компаньон не отдаёт статус по радио — шума и аптайма у него нет">н/д</span>' : '—';
   }
   var ROLE = { repeater: 'репитер', room: 'комната', companion: 'компаньон', sensor: 'датчик' };
 

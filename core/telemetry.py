@@ -49,6 +49,8 @@ _BETWEEN_REQUESTS_SECONDS = 2.0
 # После опроса — столько секунд ждём, пока прошивка пришлёт PATH_UPDATE и библиотека обновит
 # контакт: путь пишется в базу уже после ответа (ответ, пришедший flood'ом, меняет маршрут).
 _PATH_SETTLE_SECONDS = 1.5
+# Тип контакта companion в протоколе MeshCore (у репитера 2, у room server 3, у сенсора 4).
+_COMPANION_TYPE = 1
 # Сколько подряд неудачных опросов считается «нода пропала».
 _OFFLINE_AFTER_FAILED_POLLS = 2
 
@@ -369,14 +371,20 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
     name, delay = node["name"], cfg["retry_delay_seconds"]
     attempts = 1 + cfg["retries"]
     error = "нет ответа"
+    # Companion-нода статус удалённо не отдаёт (шум, аптайм, счётчики), только телеметрию:
+    # запрос статуса каждый раз уходил в эфир впустую и стоил ~25 с ожидания и повтора.
+    with_status = contact.get("type") != _COMPANION_TYPE
     for attempt in range(1, attempts + 1):
-        status, why_status, rtt_status = await _fetch(mc, contact, "status")
-        await asyncio.sleep(_BETWEEN_REQUESTS_SECONDS)
+        if with_status:
+            status, why_status, rtt_status = await _fetch(mc, contact, "status")
+            await asyncio.sleep(_BETWEEN_REQUESTS_SECONDS)
+        else:
+            status, why_status, rtt_status = None, None, None
         lpp, why_lpp, rtt_lpp = await _fetch(mc, contact, "telemetry")
         rtt = rtt_status or rtt_lpp
         if status or lpp:
             note = None
-            if not (status and lpp):
+            if with_status and not (status and lpp):
                 # Ответила только половина: добираем недостающую одним запросом, а не
                 # повторяем весь опрос — нода, не умеющая что-то одно, не должна
                 # получать лишние запросы каждый раз.
@@ -402,7 +410,7 @@ async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
                         f"{readings.get('batt_v', float('nan')):.2f} В, "
                         f"{readings.get('temp_c', float('nan')):.1f} °C")
             return True
-        error = f"статус: {why_status}; телеметрия: {why_lpp}"
+        error = f"статус: {why_status}; телеметрия: {why_lpp}" if with_status else f"телеметрия: {why_lpp}"
         if attempt < attempts:
             logger.warning(f"📡 Телеметрия {name}: нет ответа (попытка {attempt}/{attempts}, путь {path_text}) — "
                            f"{error}; повтор через {delay:g} с")
