@@ -110,6 +110,8 @@ _KNOWN_METRICS = [
     ("direct_dups", "Дубли direct", "шт", "counter", "status"),
     ("full_evts", "Переполнений очереди", "шт", "counter", "status"),
 ]
+# Значение шума эфира, которое означает сбой измерения, а не реальный уровень.
+_BAD_NOISE_FLOOR = -120.0
 # Поля ответа статуса, которые называются в базе иначе.
 _STATUS_RENAMES = {"airtime": "airtime_s", "uptime": "uptime_s", "rx_airtime": "rx_airtime_s"}
 
@@ -221,6 +223,11 @@ def store_poll(db: sqlite3.Connection, node: dict, ts: int, readings: dict[str, 
     events: list[tuple[str, str]] = []
 
     if ok:
+        # Шум ровно −120 dBm — ошибка измерения (нода отдаёт заглушку), в базу не пишем.
+        if readings.get("noise_floor") == _BAD_NOISE_FLOOR:
+            del readings["noise_floor"]
+            logger.warning(f"⚠️  Телеметрия {node['name']}: шум эфира {_BAD_NOISE_FLOOR:.0f} dBm — ошибка измерения, не записан")
+
         # Батарея: свой датчик точнее, статус — запасной источник (то же напряжение в мВ).
         if "batt_v" not in readings and "batt_v_status" in readings:
             readings["batt_v"] = readings["batt_v_status"]
