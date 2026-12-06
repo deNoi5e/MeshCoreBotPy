@@ -57,6 +57,13 @@ class WatchedBlacklist:
         self._raw = initial.strip()
         self._stamp: tuple[int, int] | None = None
         self._refresh(first=True)
+        logger.info(f"🚫 Блэклист при старте: {self._describe()}")
+
+    def _describe(self) -> str:
+        masks = [m.strip() for m in self._raw.split(",") if m.strip()]
+        if not masks:
+            return "пусто"
+        return f"{len(masks)} шт.: " + ", ".join(masks)
 
     def __bool__(self) -> bool:
         self._refresh()
@@ -89,4 +96,4 @@ class WatchedBlacklist:
         self._patterns = parse_blacklist(raw)
         self._raw = raw
         if not first:
-            logger.info(f"🚫 Блэклист обновлён из {self._path.name}: {raw or '(пусто)'}")
+            logger.info(f"🚫 Блэклист обновлён из {self._path.name}: {self._describe()}")
