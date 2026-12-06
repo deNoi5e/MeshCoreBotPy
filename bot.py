@@ -9,12 +9,13 @@ import sys
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
 
 from dotenv import load_dotenv
 from meshcore import MeshCore, SerialConnection, TCPConnection, events
 
 from core.botver import BOT_VERSION, deployed_at
-from core.blacklist import BLACKLIST_REPLY, is_blacklisted, parse_blacklist
+from core.blacklist import BLACKLIST_REPLY, WatchedBlacklist, is_blacklisted
 from core.commands import dispatch, is_command, is_unaddressed
 from core.echo import send_until_heard, track_own_sends
 from core.contacts import (
@@ -415,7 +416,9 @@ def load_settings():
         "telemetry": _telemetry_settings(),
         # Блэклист нод: маски имён через запятую (`Wan*`, `?` — один символ, без учёта
         # регистра). Таким нодам бот на команды отвечает отказом. Пусто — блэклиста нет.
-        "blacklist": parse_blacklist(os.environ.get("BLACKLIST_NODES", "")),
+        # Перечитывается из .env при его изменении, без перезапуска бота.
+        "blacklist": WatchedBlacklist(Path(__file__).resolve().parent / ".env",
+                                      os.environ.get("BLACKLIST_NODES", "")),
         # Канал, куда сообщать о каждом новом контакте на ноде. Не задан — не сообщать.
         "contacts_new_channel_idx": (int(os.environ["CONTACTS_NEW_CHANNEL_IDX"])
                                      if os.environ.get("CONTACTS_NEW_CHANNEL_IDX", "").strip()
@@ -806,13 +809,13 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
             # Отказ — только на команды: обычную болтовню бот и так не комментирует.
             blacklisted = False
             blacklist = config.get("blacklist")
-            if blacklist and is_command(text):
+            if is_command(text) and blacklist:
                 if is_channel:
                     who = sender
                 else:
                     contact = mc.get_contact_by_key_prefix(source_key)
                     who = (contact or {}).get("adv_name") or ""
-                blacklisted = is_blacklisted(who, blacklist)
+                blacklisted = is_blacklisted(who, blacklist.patterns)
                 if blacklisted:
                     logger.info(f"   🚫 «{who}» в блэклисте, команда не выполняется: '{text}'")
 
