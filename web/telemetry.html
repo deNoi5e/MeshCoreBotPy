@@ -372,23 +372,26 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
   var LOADED = 0, pendTimer = null, toastTimer = null;
   function serverNow() { return NOW + (Date.now() / 1000 - LOADED); }
   function mmss(s) { return Math.floor(s / 60) + ':' + pad(s % 60); }
+  /* Вид кнопки по состоянию (pending, момент разрешения, компактная). Используется и при отрисовке,
+     и таймером: иначе после перерисовки кнопки были пустыми до ближайшего тика (мигание). */
+  function pollView(pending, at, mini) {
+    var left = Math.ceil(at - serverNow());
+    if (pending) return { txt: mini ? '⏳' : '⏳ ждёт очереди', off: true,
+      title: 'Запрос принят — бот опросит ноду, когда подойдёт очередь (между нодами есть пауза)' };
+    if (left > 0) return { txt: mini ? '↻' : '↻ через ' + mmss(left), off: true,
+      title: 'Принудительный опрос — не чаще раза в 3 минуты; снова можно через ' + mmss(left) };
+    return { txt: mini ? '↻' : '↻ Опросить сейчас', off: false, title: 'Опросить ноду вне расписания (статус и телеметрия)' };
+  }
   function pollBtn(n, mini) {
+    var at = n.force_at || 0, v = pollView(!!n.force_pending, at, mini);
     return '<button type="button" class="btn pollbtn' + (mini ? ' mini' : '') + '" data-poll="' + n.id + '" data-mini="' + (mini ? 1 : 0) +
-      '" data-pending="' + (n.force_pending ? 1 : 0) + '" data-at="' + (n.force_at || 0) + '"></button>';
+      '" data-pending="' + (n.force_pending ? 1 : 0) + '" data-at="' + at + '" title="' + v.title + '"' + (v.off ? ' disabled' : '') + '>' + v.txt + '</button>';
   }
   function refreshPollButtons() {
-    var now = serverNow();
     document.querySelectorAll('[data-poll]').forEach(function (b) {
-      var mini = b.getAttribute('data-mini') === '1', left = Math.ceil(+b.getAttribute('data-at') - now), txt, title, off = true;
-      if (b.getAttribute('data-pending') === '1') {
-        txt = mini ? '⏳' : '⏳ ждёт очереди'; title = 'Запрос принят — бот опросит ноду, когда подойдёт очередь (между нодами есть пауза)';
-      } else if (left > 0) {
-        txt = mini ? '↻' : '↻ через ' + mmss(left); title = 'Принудительный опрос — не чаще раза в 3 минуты; снова можно через ' + mmss(left);
-      } else {
-        txt = mini ? '↻' : '↻ Опросить сейчас'; title = 'Опросить ноду вне расписания (статус и телеметрия)'; off = false;
-      }
-      if (b.textContent !== txt) b.textContent = txt;
-      b.title = title; b.disabled = off;
+      var v = pollView(b.getAttribute('data-pending') === '1', +b.getAttribute('data-at'), b.getAttribute('data-mini') === '1');
+      if (b.textContent !== v.txt) b.textContent = v.txt;
+      b.title = v.title; b.disabled = v.off;
     });
   }
   function toast(text, err) {
