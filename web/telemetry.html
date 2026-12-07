@@ -117,7 +117,8 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
 .btn.primary { background: var(--s1); border-color: var(--s1); color: #fff; font-weight: 650; }
 .btn.primary:hover { filter: brightness(1.08); }
 .btn:disabled { opacity: .5; cursor: default; }
-.btn.mini { padding: 1px 8px; line-height: 1.4; }
+.btn.mini { padding: 1px 0; width: 34px; text-align: center; line-height: 1.4; flex: none; }
+.cellv.lastc { display: flex; justify-content: space-between; min-width: 190px; }
 .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 20; max-width: min(560px, calc(100vw - 24px)); background: var(--ink); color: var(--surface); border-radius: 10px; padding: 10px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.3); }
 .toast[hidden] { display: none; }
 .toast.err { background: var(--crit); color: #fff; }
@@ -358,7 +359,7 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
         '<td class="r num' + oldCls(n, 'noise_floor') + '">' + (n.latest.noise_floor == null ? noData(n) : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + staleTag(n, 'noise_floor') + '</td>' +
         '<td class="r num' + oldCls(n, 'uptime_s') + '">' + (n.latest.uptime_s == null ? noData(n) : dur(n.latest.uptime_s)) + staleTag(n, 'uptime_s') + '</td>' +
         '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
-        '<td class="muted"><span class="cellv"><span>' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</span>' + pollBtn(n, true) + '</span></td></tr>';
+        '<td class="muted"><span class="cellv lastc"><span>' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</span>' + pollBtn(n, true) + '</span></td></tr>';
     });
     $('nodeTable').innerHTML = h + '</tbody>';
   }
