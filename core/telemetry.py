@@ -51,6 +51,11 @@ _BETWEEN_REQUESTS_SECONDS = 2.0
 # После опроса — столько секунд ждём, пока прошивка пришлёт PATH_UPDATE и библиотека обновит
 # контакт: путь пишется в базу уже после ответа (ответ, пришедший flood'ом, меняет маршрут).
 _PATH_SETTLE_SECONDS = 1.5
+# Последний путь, который мы видели у контакта (ключ — public_key hex): для строки лога о PATH_UPDATE.
+_last_path: dict[str, tuple[int | None, str | None]] = {}
+# Нода, которую опрашивают прямо сейчас (None — опроса нет): по логу видно, пришёл ли PATH_UPDATE
+# во время опроса или сам по себе (чужой трафик, приложение на той же ноде).
+_polling_now: str | None = None
 # Тип контакта companion в протоколе MeshCore (у репитера 2, у room server 3, у сенсора 4).
 _COMPANION_TYPE = 1
 # Сколько подряд неудачных опросов считается «нода пропала».
@@ -342,6 +347,8 @@ async def _path_after(mc, node_name: str, contact: dict, before: tuple[int | Non
     await asyncio.sleep(_PATH_SETTLE_SECONDS)
     fresh = await _read_node_contact(mc, node_name, contact) or mc.get_contact_by_name(node_name) or contact
     after = _contact_path(fresh)
+    if fresh.get("public_key"):
+        _last_path[fresh["public_key"]] = after
     if after != before:
         logger.info(f"📡 Телеметрия {node_name}: маршрут изменился за время опроса: "
                     f"{_path_text(before)} → {_path_text(after)}")
@@ -351,6 +358,44 @@ async def _path_after(mc, node_name: str, contact: dict, before: tuple[int | Non
 def _path_text(path: tuple[int | None, str | None]) -> str:
     path_len, path_hex = path
     return f"{path_len} хоп., {path_hex}" if path_len is not None else "пути нет (flood)"
+
+
+def watch_path_updates(mc):
+    """Подписка на PATH_UPDATE: каждое изменение пути контакта на ноде бота — строкой в лог.
+
+    Событие несёт только public_key, поэтому свежий контакт читается с ноды (команда 30) под
+    замком запросов — не вклинивается в идущий опрос. В строке: старый и новый путь, и пришло ли
+    событие во время опроса (какой ноды) или вне его. Старый путь известен, только если мы уже
+    видели контакт (после опроса или прошлого PATH_UPDATE), иначе «?». Возвращает подписку.
+    """
+    async def on_path_update(event) -> None:
+        key = (event.payload or {}).get("public_key")
+        if not key:
+            return
+        contact = mc.get_contact_by_key_prefix(key)
+        name = (contact or {}).get("adv_name") or key[:12]
+        during = f"во время опроса {_polling_now}" if _polling_now else "вне опроса"
+        lock = getattr(mc.commands, "_mesh_request_lock", None) or contextlib.nullcontext()
+        try:
+            async with lock:
+                fresh = await _read_node_contact(mc, name, contact) if contact else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"🧭 PATH_UPDATE {name}: не прочитать контакт: {e!r}")
+            fresh = None
+        source = fresh or contact
+        if source is None:
+            logger.info(f"🧭 PATH_UPDATE {name}: контакта нет в кеше, {during}")
+            return
+        new = _contact_path(source)
+        old = _last_path.get(key)
+        old_text = _path_text(old) if key in _last_path else "?"
+        _last_path[key] = new
+        stale = "" if fresh else " (с ноды не прочитан, по кешу)"
+        logger.info(f"🧭 PATH_UPDATE {name}: {old_text} → {_path_text(new)}, {during}{stale}")
+
+    return mc.subscribe(EventType.PATH_UPDATE, on_path_update)
 
 
 async def _fetch(mc, contact: dict, what: str) -> tuple[dict | list | None, str | None, int | None]:
@@ -528,8 +573,10 @@ async def telemetry_scheduler(mc, config: dict) -> None:
     Настройки перечитываются каждые `_SETTINGS_CHECK_SECONDS`, поэтому планировщик работает
     всегда — и когда опрос выключен: его можно включить с веб-страницы без перезапуска.
     """
+    global _polling_now
     cfg = config["telemetry"]
     db = open_db(cfg["db_path"])
+    path_subscription = watch_path_updates(mc)
     try:
         applied: tuple | None = None
         nodes: list[dict] = []
@@ -558,14 +605,18 @@ async def telemetry_scheduler(mc, config: dict) -> None:
                 # Ждём не дольше периода проверки настроек и пересчитываем: нода могла пропасть из списка.
                 await asyncio.sleep(min(wait, _SETTINGS_CHECK_SECONDS))
                 continue
+            _polling_now = node["name"]
             try:
                 await poll_node(mc, db, node, cfg)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"❌ Ошибка опроса телеметрии {node['name']}: {e!r}")
+            finally:
+                _polling_now = None
             last_end = time.time()
             due[node["id"]] = (last_end + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
                                if interval > 0 else _NEVER)
     finally:
+        mc.unsubscribe(path_subscription)
         db.close()
