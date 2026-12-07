@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Телеметрия нод</title>
+<!-- иконка: три узла сети, оранжевый — бот (SVG прямо в адресе, отдельный файл не нужен) -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23257de0'/%3E%3Cpath d='M32 15 L13 47 H51 Z' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linejoin='round' opacity='.85'/%3E%3Ccircle cx='32' cy='15' r='7' fill='%23fff'/%3E%3Ccircle cx='13' cy='47' r='7' fill='%23fff'/%3E%3Ccircle cx='51' cy='47' r='7' fill='%23f47230' stroke='%23fff' stroke-width='2.5'/%3E%3C/svg%3E">
 <style>
 /* Сверху список нод со сводкой, ниже выбранная нода (статистика + 4 графика), сравнение нод и события. */
 :root {
@@ -115,6 +117,10 @@ tbody tr.node.drop-after td { box-shadow: inset 0 -2px 0 var(--s1); }
 .btn.primary { background: var(--s1); border-color: var(--s1); color: #fff; font-weight: 650; }
 .btn.primary:hover { filter: brightness(1.08); }
 .btn:disabled { opacity: .5; cursor: default; }
+.btn.mini { padding: 1px 8px; line-height: 1.4; }
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 20; max-width: min(560px, calc(100vw - 24px)); background: var(--ink); color: var(--surface); border-radius: 10px; padding: 10px 16px; box-shadow: 0 6px 24px rgba(0,0,0,.3); }
+.toast[hidden] { display: none; }
+.toast.err { background: var(--crit); color: #fff; }
 dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px; padding: 0; width: min(520px, calc(100vw - 24px)); box-shadow: 0 12px 40px rgba(0,0,0,.28); }
 dialog::backdrop { background: rgba(0,0,0,.4); }
 dialog form { padding: 18px 20px 16px; display: grid; gap: 14px; }
@@ -179,6 +185,8 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
 
   <div class="foot" id="foot"></div>
 </div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <dialog id="setDlg" aria-labelledby="setTitle">
   <form method="dialog" id="setForm" autocomplete="off">
@@ -350,7 +358,7 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
         '<td class="r num' + oldCls(n, 'noise_floor') + '">' + (n.latest.noise_floor == null ? noData(n) : f(n.latest.noise_floor, 0) + ' dBm') + mmLine(n, 'noise_floor') + staleTag(n, 'noise_floor') + '</td>' +
         '<td class="r num' + oldCls(n, 'uptime_s') + '">' + (n.latest.uptime_s == null ? noData(n) : dur(n.latest.uptime_s)) + staleTag(n, 'uptime_s') + '</td>' +
         '<td class="r num">' + (n.success7d == null ? '—' : n.success7d + '%') + '</td>' +
-        '<td class="muted">' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</td></tr>';
+        '<td class="muted"><span class="cellv"><span>' + (n.last_ok ? ago(NOW - n.last_ok) + '<span class="mm" title="время последнего удачного опроса">' + dhm(n.last_ok) + '</span>' : 'ни разу') + '</span>' + pollBtn(n, true) + '</span></td></tr>';
     });
     $('nodeTable').innerHTML = h + '</tbody>';
   }
@@ -358,6 +366,42 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
   function noData(n) {
     return n.role === 'companion' ? '<span class="muted" title="Компаньон не отдаёт статус по радио — шума и аптайма у него нет">н/д</span>' : '—';
   }
+  /* Принудительный опрос: кнопка на строке ноды и в её подробностях. Состояние — с сервера (force_pending, force_at):
+     не чаще раза в 3 минуты на ноду; время «сейчас» оцениваем по часам сервера из последней загрузки, а не по часам браузера. */
+  var LOADED = 0, pendTimer = null, toastTimer = null;
+  function serverNow() { return NOW + (Date.now() / 1000 - LOADED); }
+  function mmss(s) { return Math.floor(s / 60) + ':' + pad(s % 60); }
+  function pollBtn(n, mini) {
+    return '<button type="button" class="btn pollbtn' + (mini ? ' mini' : '') + '" data-poll="' + n.id + '" data-mini="' + (mini ? 1 : 0) +
+      '" data-pending="' + (n.force_pending ? 1 : 0) + '" data-at="' + (n.force_at || 0) + '"></button>';
+  }
+  function refreshPollButtons() {
+    var now = serverNow();
+    document.querySelectorAll('[data-poll]').forEach(function (b) {
+      var mini = b.getAttribute('data-mini') === '1', left = Math.ceil(+b.getAttribute('data-at') - now), txt, title, off = true;
+      if (b.getAttribute('data-pending') === '1') {
+        txt = mini ? '⏳' : '⏳ ждёт очереди'; title = 'Запрос принят — бот опросит ноду, когда подойдёт очередь (между нодами есть пауза)';
+      } else if (left > 0) {
+        txt = mini ? '↻' : '↻ через ' + mmss(left); title = 'Принудительный опрос — не чаще раза в 3 минуты; снова можно через ' + mmss(left);
+      } else {
+        txt = mini ? '↻' : '↻ Опросить сейчас'; title = 'Опросить ноду вне расписания (статус и телеметрия)'; off = false;
+      }
+      if (b.textContent !== txt) b.textContent = txt;
+      b.title = title; b.disabled = off;
+    });
+  }
+  function toast(text, err) {
+    var t = $('toast'); t.textContent = text; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 7000);
+  }
+  function forcePoll(id) {
+    fetch('api/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: id }) })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; }); })
+      .then(function () { toast('Запрос принят: нода будет опрошена, когда подойдёт очередь (обычно за 1–3 минуты)'); })
+      .catch(function (e) { toast('Не принято: ' + e.message, true); })
+      .then(load);
+  }
+  setInterval(refreshPollButtons, 1000);
   var ROLE = { repeater: 'репитер', room: 'комната', companion: 'компаньон', sensor: 'датчик' };
 
   /* ---------- графики ---------- */
@@ -482,7 +526,7 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
     det.innerHTML = '<header style="padding-bottom:10px"><div class="detail-head" style="--nc:' + col + '"><h2 style="display:flex;align-items:center;gap:8px;font-size:18px"><span class="dot"></span>' + esc(n.name) + '</h2>' +
       '<span class="pill ' + n.status + '"><i>' + s[0] + '</i>' + s[1] + '</span>' +
       '<span class="muted">маршрут на момент последнего опроса: <span class="path">' + pathStr(n) + '</span></span></div>' +
-      '<span class="muted">период: ' + RLABEL[range] + '</span></header>' +
+      '<span style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center">' + pollBtn(n, false) + '<span class="muted">период: ' + RLABEL[range] + '</span></span></header>' +
       '<div class="scroll" style="padding:0 4px"><table><thead><tr><th>Показатель</th><th class="r">Сейчас</th><th class="r">Мин</th><th class="r">Среднее</th><th class="r">Макс</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<div style="padding:10px 16px 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center"><span class="muted" style="margin-right:4px">Последние опросы:</span>' + (polls || '<span class="muted">пока не было</span>') + '</div>' +
       '<div class="grid2" style="padding:14px 16px 0" id="charts"></div>';
@@ -548,8 +592,11 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     }).then(function (d) {
-      D = d; TZ = d.tz; NOW = d.generated_at; INTERVAL = d.interval_s; BUCKET = d.bucket_s || 0;
-      render();
+      D = d; TZ = d.tz; NOW = d.generated_at; INTERVAL = d.interval_s; BUCKET = d.bucket_s || 0; LOADED = Date.now() / 1000;
+      render(); refreshPollButtons();
+      /* пока запрос опроса ждёт бота — перечитываем чаще, чтобы увидеть результат */
+      clearTimeout(pendTimer);
+      if (D.nodes.some(function (n) { return n.force_pending; })) pendTimer = setTimeout(load, 10000);
     }).catch(function (e) {
       var note = $('note'); note.hidden = false; note.textContent = 'Не удалось загрузить данные: ' + e.message + '. Страница повторит попытку сама.';
     });
@@ -558,7 +605,9 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
   document.addEventListener('click', function (e) {
     var t = e.target.closest('button, tr.node');
     if (!t || !D) return;
-    if (t.closest('#rangeSeg')) {
+    if (t.hasAttribute('data-poll')) {
+      t.disabled = true; forcePoll(+t.getAttribute('data-poll'));
+    } else if (t.closest('#rangeSeg')) {
       range = t.getAttribute('data-r'); lsSet('tele.range', range);
       document.querySelectorAll('#rangeSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b === t); });
       load();

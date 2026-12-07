@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 # Как часто планировщик заглядывает в таблицу `setting`: правка с веб-страницы применяется не позже.
 _SETTINGS_CHECK_SECONDS = 15.0
+# «Времени следующего опроса нет» (опрос по расписанию выключен): ждём только принудительных запросов.
+_NEVER = float("inf")
 
 # Разброс интервала между опросами одной ноды: ±10 %.
 _JITTER = 0.10
@@ -449,8 +451,9 @@ def _apply_settings(db: sqlite3.Connection, mc, cfg: dict, settings: dict, old_d
     nodes = sync_nodes(db, mc, names)
     if not names or interval <= 0:
         logger.info(f"📈 Опрос телеметрии отключён: {'нод нет' if not names else 'интервал 0'} "
-                    f"(настройки — {'базы' if settings['nodes_source'] == 'db' or settings['interval_source'] == 'db' else '.env'})")
-        return nodes, {}
+                    f"(настройки — {'базы' if settings['nodes_source'] == 'db' or settings['interval_source'] == 'db' else '.env'})"
+                    f"{'; принудительный опрос со страницы работает' if names else ''}")
+        return nodes, {n["id"]: _NEVER for n in nodes}
     logger.info(f"📈 Опрос телеметрии: {', '.join(names)}; раз в {_interval_text(interval)} ±{_JITTER:.0%}, "
                 f"до {cfg['retries']} повторов с паузой {cfg['retry_delay_seconds']:g} с, "
                 f"пауза между нодами не меньше {cfg['min_gap_seconds']:g} с; база {cfg['db_path']}; "
@@ -461,6 +464,28 @@ def _apply_settings(db: sqlite3.Connection, mc, cfg: dict, settings: dict, old_d
     due = {n["id"]: (old_due[n["id"]] if keep and n["id"] in old_due else _initial_due(db, n, interval, now))
            for n in nodes}
     return nodes, due
+
+
+def _apply_poll_requests(db: sqlite3.Connection, nodes: list[dict], due: dict) -> None:
+    """Запросы «Опросить сейчас» со страницы: нода встаёт первой в очередь (пауза между нодами сохраняется).
+
+    Запрос, на который уже ответил плановый опрос (он завершился позже запроса), пропускается.
+    """
+    try:
+        requests = telemetry_settings.take_requests(db)
+        by_id = {n["id"]: n for n in nodes}
+        for node_id, requested_at in requests:
+            node = by_id.get(node_id)
+            if node is None:
+                continue
+            last = db.execute("SELECT MAX(ts) FROM poll WHERE node_id = ?", (node_id,)).fetchone()[0]
+            if last and last >= requested_at:
+                logger.info(f"📈 Запрос опроса {node['name']} со страницы пропущен: она уже опрошена после запроса")
+                continue
+            due[node_id] = 0.0
+            logger.info(f"📈 Принудительный опрос {node['name']} (запрошен со страницы)")
+    except sqlite3.Error as e:
+        logger.warning(f"⚠️  Не прочитать запросы опроса из базы: {e!r}")
 
 
 async def telemetry_scheduler(mc, config: dict) -> None:
@@ -489,9 +514,10 @@ async def telemetry_scheduler(mc, config: dict) -> None:
                 nodes, due = _apply_settings(db, mc, cfg, settings, due, interval if applied else None)
                 interval = settings["interval_s"]
                 applied = (tuple(settings["nodes"]), interval)
-            if not nodes or interval <= 0:
+            if not nodes:
                 await asyncio.sleep(_SETTINGS_CHECK_SECONDS)
                 continue
+            _apply_poll_requests(db, nodes, due)
             node = min(nodes, key=lambda n: due[n["id"]])
             wait = max(due[node["id"]] - time.time(), last_end + cfg["min_gap_seconds"] - time.time(), 0.0)
             if wait > 0:
@@ -505,6 +531,7 @@ async def telemetry_scheduler(mc, config: dict) -> None:
             except Exception as e:
                 logger.error(f"❌ Ошибка опроса телеметрии {node['name']}: {e!r}")
             last_end = time.time()
-            due[node["id"]] = last_end + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
+            due[node["id"]] = (last_end + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
+                               if interval > 0 else _NEVER)
     finally:
         db.close()

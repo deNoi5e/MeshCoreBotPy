@@ -5,6 +5,9 @@
 так что перезапуск не нужен. Пока в базе ничего не сохранено, действуют значения из
 `.env` (`TELEMETRY_NODES`, `TELEMETRY_INTERVAL`); сохранённое в базе приоритетнее.
 
+Там же — очередь принудительных опросов (`poll_request`): кнопка «Опросить сейчас» на
+странице кладёт запрос, бот забирает его тем же способом и ставит ноду первой в очередь.
+
 Модуль не зависит ни от `meshcore`, ни от `aiohttp` — его импортируют оба процесса.
 """
 
@@ -17,12 +20,19 @@ MIN_INTERVAL_SECONDS = 10 * 60
 MAX_INTERVAL_SECONDS = 7 * 86400
 MAX_NODES = 20
 MAX_NAME_LENGTH = 64
+# Принудительный опрос одной ноды — не чаще раза в столько секунд (считая и плановые опросы этой ноды).
+FORCE_MIN_GAP_SECONDS = 180
 
 _TABLE = """
 CREATE TABLE IF NOT EXISTS setting (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL,
     updated_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS poll_request (
+    node_id       INTEGER PRIMARY KEY,
+    requested_at  INTEGER NOT NULL,
+    taken_at      INTEGER
 );
 """
 
@@ -31,8 +41,17 @@ class SettingsError(ValueError):
     """Введённое значение не принято; текст — для показа человеку."""
 
 
+class PollRequestError(Exception):
+    """Принудительный опрос не принят. `status` — HTTP-код, `retry_after` — через сколько секунд можно снова."""
+
+    def __init__(self, message: str, status: int = 409, retry_after: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
 def ensure_table(db: sqlite3.Connection) -> None:
-    db.execute(_TABLE)
+    db.executescript(_TABLE)
 
 
 def parse_interval(raw) -> int | None:
@@ -122,3 +141,54 @@ def save(db: sqlite3.Connection, nodes: list[str], interval_s: int) -> None:
         db.execute("INSERT INTO setting (key, value, updated_at) VALUES (?,?,?) "
                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                    (key, json.dumps(value, ensure_ascii=False), now))
+
+
+def force_state(db: sqlite3.Connection, node_id: int) -> dict:
+    """Состояние принудительного опроса ноды: `pending` — запрос ждёт бота, `available_at` — с какого
+    момента можно просить снова (последний опрос или запрос + `FORCE_MIN_GAP_SECONDS`; None — сразу)."""
+    try:
+        req = db.execute("SELECT requested_at, taken_at FROM poll_request WHERE node_id = ?", (node_id,)).fetchone()
+    except sqlite3.OperationalError:       # таблицы ещё нет — бот не перезапущен после обновления
+        req = None
+    last_poll = db.execute("SELECT MAX(ts) FROM poll WHERE node_id = ?", (node_id,)).fetchone()[0]
+    last = max(req[0] if req else 0, last_poll or 0)
+    return {"pending": bool(req and req[1] is None),
+            "available_at": last + FORCE_MIN_GAP_SECONDS if last else None}
+
+
+def request_poll(db: sqlite3.Connection, node_id: int, now: int | None = None) -> int:
+    """Просит бота опросить ноду вне расписания. Возвращает время, с которого можно просить снова.
+
+    Не принимает запрос (`PollRequestError`), если нода неизвестна или выключена, прошлый запрос ещё
+    не выполнен или с последнего опроса/запроса прошло меньше `FORCE_MIN_GAP_SECONDS`. Проверка и запись —
+    одной транзакцией, чтобы две вкладки не прошли одновременно. Коммит — на вызывающем.
+    """
+    now = int(time.time()) if now is None else now
+    db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT enabled FROM node WHERE id = ?", (node_id,)).fetchone()
+    if row is None or not row[0]:
+        raise PollRequestError("такой ноды нет в списке опроса", status=404)
+    state = force_state(db, node_id)
+    if state["pending"]:
+        raise PollRequestError("запрос уже принят — нода ждёт очереди на опрос")
+    if state["available_at"] and now < state["available_at"]:
+        wait = state["available_at"] - now
+        raise PollRequestError(f"не чаще раза в {FORCE_MIN_GAP_SECONDS // 60} минуты: подождите ещё {wait} с",
+                               status=429, retry_after=wait)
+    db.execute("INSERT INTO poll_request (node_id, requested_at, taken_at) VALUES (?,?,NULL) "
+               "ON CONFLICT(node_id) DO UPDATE SET requested_at = excluded.requested_at, taken_at = NULL",
+               (node_id, now))
+    return now + FORCE_MIN_GAP_SECONDS
+
+
+def take_requests(db: sqlite3.Connection) -> list[tuple[int, int]]:
+    """Бот забирает невыполненные запросы: [(node_id, requested_at)], отмечая их взятыми."""
+    try:
+        rows = db.execute("SELECT node_id, requested_at FROM poll_request WHERE taken_at IS NULL").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    if rows:
+        with db:       # отмечаем ровно прочитанные запросы: пришедший между чтением и записью останется на следующий раз
+            db.executemany("UPDATE poll_request SET taken_at = ? WHERE node_id = ? AND requested_at = ? AND taken_at IS NULL",
+                           [(int(time.time()), r[0], r[1]) for r in rows])
+    return [(r[0], r[1]) for r in rows]

@@ -11,6 +11,7 @@
   GET  /api/data?range=  24h | 7d | 30d | 90d — сводка по всем нодам, статистика и ряды за период, события
   GET  /api/settings     список нод (с отметкой, нашёл ли их бот в контактах) и интервал опроса
   POST /api/settings     {"nodes": [имена], "interval_s": секунды (0 — выключить)}
+  POST /api/poll         {"node_id": id} — опросить ноду вне расписания (не чаще раза в 3 минуты на ноду)
 """
 
 import asyncio
@@ -133,8 +134,10 @@ def build_payload(db_path: str, range_key: str, env: dict, tz: int) -> dict:
                     "(SELECT MAX(ts) FROM reading WHERE node_id = r.node_id AND metric = r.metric)", (nid,)):
                 latest[r["metric"]] = r["value"]
                 latest_ts[r["metric"]] = r["ts"]
+            force = telemetry_settings.force_state(db, nid)
             node = {
                 "id": nid, "name": n["name"], "role": n["role"],
+                "force_pending": force["pending"], "force_at": force["available_at"],
                 "path": last_poll["path_hex"] if last_poll else None,
                 "hops": last_poll["path_len"] if last_poll else None,
                 "last_error": last_poll["error"] if last_poll and not last_poll["ok"] else None,
@@ -209,11 +212,29 @@ def put_settings(db_path: str, nodes: list[str], interval_s: int) -> None:
         db.close()
 
 
-def _same_origin(request: web.Request) -> bool:
-    """Запрос с другой страницы (Origin чужого хоста) не принимаем: на странице нет авторизации,
-    и без этой проверки любая открытая в браузере страница могла бы менять настройки."""
+def post_poll_request(db_path: str, node_id: int) -> int:
+    """Кладёт запрос внепланового опроса ноды; возвращает, с какого момента можно просить снова.
+    Не принят — `PollRequestError` (нет ноды, уже ждёт очереди, слишком часто)."""
+    db = sqlite3.connect(db_path, timeout=10)
+    try:
+        telemetry_settings.ensure_table(db)
+        try:
+            available_at = telemetry_settings.request_poll(db, node_id)
+        except telemetry_settings.PollRequestError:
+            db.rollback()
+            raise
+        db.commit()
+        return available_at
+    finally:
+        db.close()
+
+
+def _allowed(request: web.Request) -> bool:
+    """Менять что-либо можно только JSON-запросом со своей же страницы: авторизации нет, и без
+    этой проверки любая открытая в браузере чужая страница могла бы менять настройки и дёргать опрос
+    (JSON с другого сайта браузер без разрешения сервера не отправит, а Origin чужого хоста не пустим)."""
     origin = request.headers.get("Origin")
-    return origin is None or urlsplit(origin).netloc == request.host
+    return request.content_type == "application/json" and (origin is None or urlsplit(origin).netloc == request.host)
 
 
 def make_app(db_path: str, env: dict, tz: int) -> web.Application:
@@ -248,7 +269,7 @@ def make_app(db_path: str, env: dict, tz: int) -> web.Application:
             return web.json_response({"error": "база недоступна"}, status=503)
 
     async def api_settings_post(request: web.Request) -> web.Response:
-        if request.content_type != "application/json" or not _same_origin(request):
+        if not _allowed(request):
             return web.json_response({"error": "запрос не принят"}, status=403)
         try:
             body = await request.json()
@@ -269,7 +290,31 @@ def make_app(db_path: str, env: dict, tz: int) -> web.Application:
                     f"интервал {interval_s} с (бот применит в течение ~15 с)")
         return web.json_response(await settings_payload(), headers={"Cache-Control": "no-store"})
 
+    async def api_poll_post(request: web.Request) -> web.Response:
+        if not _allowed(request):
+            return web.json_response({"error": "запрос не принят"}, status=403)
+        try:
+            body = await request.json()
+            node_id = body.get("node_id") if isinstance(body, dict) else None
+            if isinstance(node_id, bool) or not isinstance(node_id, int):
+                return web.json_response({"error": "нужен node_id — число"}, status=400)
+        except ValueError:
+            return web.json_response({"error": "тело запроса — не JSON"}, status=400)
+        if not os.path.exists(db_path):
+            return web.json_response({"error": "база ещё не создана — бот не запускался"}, status=409)
+        try:
+            available_at = await asyncio.to_thread(post_poll_request, db_path, node_id)
+        except telemetry_settings.PollRequestError as e:
+            headers = {"Retry-After": str(e.retry_after)} if e.retry_after else {}
+            return web.json_response({"error": str(e), "retry_after": e.retry_after}, status=e.status, headers=headers)
+        except sqlite3.Error as e:
+            logger.error(f"❌ Не записать запрос опроса: {e!r}")
+            return web.json_response({"error": "база недоступна"}, status=503)
+        logger.info(f"📈 Запрос внепланового опроса ноды {node_id} с {request.remote}")
+        return web.json_response({"ok": True, "available_at": available_at}, headers={"Cache-Control": "no-store"})
+
     app = web.Application()
+    app.router.add_post("/api/poll", api_poll_post)
     app.router.add_get("/", index)
     app.router.add_get("/api/data", api_data)
     app.router.add_get("/api/settings", api_settings_get)
