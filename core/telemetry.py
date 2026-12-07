@@ -295,6 +295,40 @@ def _contact_path(contact: dict) -> tuple[int | None, str | None]:
     return path_len, contact.get("out_path") or ""
 
 
+_by_key_warned = False
+
+
+async def _read_node_contact(mc, node_name: str, contact: dict) -> dict | None:
+    """Свежий контакт прямо с ноды бота (команда 30, GET_CONTACT_BY_KEY): USB через мультиплексор,
+    в радиоэфир не уходит.
+
+    Кеш библиотеки меняется только по PATH_UPDATE/advert от ноды; путь, который поменяли из
+    приложения на той же ноде (сброс, «Напрямую»), до бота не доходит — страница показывала
+    устаревший. Запрос возвращает один контакт, а не весь список. Не получилось (прошивка не
+    знает команду, ошибка, таймаут) — None, вызывающий берёт кеш; предупреждение — один раз.
+    """
+    global _by_key_warned
+    try:
+        res = await mc.commands.get_contact_by_key(bytes.fromhex(contact["public_key"]))
+        payload = res.payload
+        if res.type == EventType.ERROR or not isinstance(payload, dict) or "out_path_len" not in payload:
+            raise RuntimeError(f"ответ {res.type}: {payload}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if not _by_key_warned:
+            _by_key_warned = True
+            logger.warning(f"📡 Телеметрия {node_name}: контакт с ноды (команда 30) не получен: {e!r} — "
+                           f"беру кеш; дальше такие ошибки только в debug")
+        else:
+            logger.debug(f"📡 Телеметрия {node_name}: контакт с ноды не получен: {e!r}")
+        return None
+    cached = mc.get_contact_by_name(node_name)
+    if cached is not None:
+        cached.update(payload)   # библиотека сама кеш по этому ответу не обновляет
+    return payload
+
+
 async def _path_after(mc, node_name: str, contact: dict, before: tuple[int | None, str | None]
                       ) -> tuple[int | None, str | None]:
     """Маршрут до ноды после опроса, а не до него.
@@ -306,7 +340,7 @@ async def _path_after(mc, node_name: str, contact: dict, before: tuple[int | Non
     Изменение за время опроса пишется в лог.
     """
     await asyncio.sleep(_PATH_SETTLE_SECONDS)
-    fresh = mc.get_contact_by_name(node_name) or contact
+    fresh = await _read_node_contact(mc, node_name, contact) or mc.get_contact_by_name(node_name) or contact
     after = _contact_path(fresh)
     if after != before:
         logger.info(f"📡 Телеметрия {node_name}: маршрут изменился за время опроса: "
