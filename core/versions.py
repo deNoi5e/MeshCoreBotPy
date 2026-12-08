@@ -25,11 +25,11 @@
     `releases/latest` отдаёт 404 и фильтр prerelease для него отключён. Список
     релизов GitHub отдаёт не в хронологическом порядке (сборки 100+ стоят
     ниже `dev.99`), поэтому свежайший релиз выбирается по `published_at` —
-    это же правило действует и для EasySkyMesh, YaziFW и MeshCore-rs;
-  * прошивка MeshCore-rs (`cm4ker/meshcore-rs`) — переписанная на Rust.
+    это же правило действует и для EasySkyMesh, YaziFW и ommesh-fw;
+  * прошивка ommesh-fw (`cm4ker/ommesh-fw`, подпись «ASM»).
     Почти все релизы — dev-сборки (prerelease), по нескольку в день, поэтому
-    фильтр prerelease отключён. Версия — из названия релиза до скобок
-    (`0.8.7-dev.18 (release #123, dev)` -> `0.8.7-dev.18`).
+    фильтр prerelease отключён. Версия — из названия релиза до скобок без
+    префикса `ommesh-fw` (`ommesh-fw D310 (release #310, dev)` -> `D310`).
 
 Релизы MeshCore выходят раз в недели, поэтому результат кэшируется на
 6 часов — у GitHub API без токена лимит 60 запросов в час на IP.
@@ -54,7 +54,7 @@ _MESHCORE_REPO = "meshcore-dev/MeshCore"
 _EASYSKYMESH_REPO = "IoTThinks/EasySkyMesh"
 _OMMESH_REPO = "cm4ker/ommesh"
 _YAZIFW_REPO = "YaziAranea/MeshCore"
-_MESHCORERS_REPO = "cm4ker/meshcore-rs"
+_MESHCORERS_REPO = "cm4ker/ommesh-fw"
 _APP_CHANGELOG = "https://app.meshcore.nz/assets/CHANGELOG.md"
 # Ссылка на скачивание приложения для рассылки: у него нет релизов на GitHub,
 # а сборки для всех платформ нумеруются синхронно — даём Google Play.
@@ -199,12 +199,13 @@ async def _yazifw_version() -> tuple[str, str, str]:
 
 
 async def _meshcorers_version() -> tuple[str, str, str]:
-    # Версия — из названия релиза до скобок: `0.8.7-dev.18 (release #123, dev)`
-    # -> `0.8.7-dev.18`. В теге (`v0.8.7-dev.18-r123`) вдобавок номер сборки.
-    # Почти все релизы — dev-сборки с пометкой prerelease, по нескольку в день;
-    # стабильные (`0.8.6 (release #76, stable)`) — редко, берём свежайший любой.
+    # Версия — из названия релиза до скобок и без префикса репозитория:
+    # `ommesh-fw D310 (release #310, dev)` -> `D310` (совпадает с тегом).
+    # Почти все релизы — dev-сборки с пометкой prerelease, по нескольку в день,
+    # поэтому берём свежайший любой.
     release = await _newest_release(_MESHCORERS_REPO, allow_prerelease=True)
     name = (release.get("name") or "").split("(", 1)[0].strip()
+    name = name.removeprefix("ommesh-fw").strip()
     if not name:
         # Название пустое — версия из тега без `v` в начале.
         name = release.get("tag_name", "").removeprefix("v")
@@ -288,7 +289,7 @@ SOURCES: dict[str, tuple[str, str, object]] = {
     "meshcore": ("📟", "MeshCore", _meshcore_version),
     "easyskymesh": ("📟", "EasySkyPS", _easyskymesh_version),
     "yazifw": ("📟", "YaziFW", _yazifw_version),
-    "meshcorers": ("📟", "RS", _meshcorers_version),
+    "meshcorers": ("📟", "ASM", _meshcorers_version),
     "app": ("📱", "App", _app_version),
     "ommesh": ("📱", "Ommesh", _ommesh_version),
 }

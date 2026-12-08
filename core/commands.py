@@ -120,7 +120,7 @@ HELP_INFO: dict[str, dict[str, str]] = {
     },
     "/ver": {
         "icon": "🆕",
-        "long": "🆕 /ver (/version) - свежие версии прошивок MeshCore, EasySkyMesh, YaziFW, MeshCore-rs и приложений.",
+        "long": "🆕 /ver (/version) - свежие версии прошивок MeshCore, EasySkyMesh, YaziFW, ommesh-fw и приложений.",
     },
     "/botver": {
         "icon": "🤖",
