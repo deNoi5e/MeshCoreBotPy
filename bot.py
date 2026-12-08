@@ -713,6 +713,10 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
                 return
             rx_log = event.payload
 
+            # Отключено: сырой payload каждого RX_LOG забивал журнал.
+            # if LOG_VERBOSE:
+            #     logger.info(f"  ----- rx_log payload = {rx_log}")
+
             payload_type = rx_log.get('payload_type')
 
             # Ретрансляция собственной передачи бота: её логирует own_sends, а в
@@ -765,6 +769,9 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
 
         async def process_message(payload, is_channel=False, route_data=None):
 
+            # Отключено: сырой payload каждого сообщения.
+            # if LOG_VERBOSE:
+            #     logger.info(f"  ----- payload = {payload}")
             sender = ""
 
             weather_channel_idx = config.get("weather_broadcast", {}).get("channel_idx", 3)
