@@ -361,16 +361,25 @@ def _path_text(path: tuple[int | None, str | None]) -> str:
 
 
 def watch_path_updates(mc):
-    """Подписка на PATH_UPDATE: каждое изменение пути контакта на ноде бота — строкой в лог.
+    """Подписка на PATH_UPDATE и ADVERTISEMENT: путь контакта на ноде бота — строкой в лог.
 
-    Событие несёт только public_key, поэтому свежий контакт читается с ноды (команда 30) под
+    События несут только public_key, поэтому свежий контакт читается с ноды (команда 30) под
     замком запросов — не вклинивается в идущий опрос. В строке: старый и новый путь, и пришло ли
     событие во время опроса (какой ноды) или вне его. Старый путь известен, только если мы уже
-    видели контакт (после опроса или прошлого PATH_UPDATE), иначе «?». Возвращает подписку.
+    видели контакт (после опроса или прошлого события), иначе «?». PATH_UPDATE пишется для любых
+    контактов. ADVERTISEMENT — только для нод, которые уже опрашивались (иначе на каждый advert
+    из эфира ушёл бы запрос к ноде), и каждый раз, даже если путь не изменился («путь не
+    изменился: …»): так видно, меняет ли advert путь. Возвращает список подписок.
     """
     async def on_path_update(event) -> None:
+        await handle(event, "PATH_UPDATE", tracked_only=False)
+
+    async def on_advertisement(event) -> None:
+        await handle(event, "ADVERTISEMENT", tracked_only=True)
+
+    async def handle(event, label: str, tracked_only: bool) -> None:
         key = (event.payload or {}).get("public_key")
-        if not key:
+        if not key or (tracked_only and key not in _last_path):
             return
         contact = mc.get_contact_by_key_prefix(key)
         name = (contact or {}).get("adv_name") or key[:12]
@@ -382,20 +391,25 @@ def watch_path_updates(mc):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.debug(f"🧭 PATH_UPDATE {name}: не прочитать контакт: {e!r}")
+            logger.debug(f"🧭 {label} {name}: не прочитать контакт: {e!r}")
             fresh = None
         source = fresh or contact
         if source is None:
-            logger.info(f"🧭 PATH_UPDATE {name}: контакта нет в кеше, {during}")
+            logger.info(f"🧭 {label} {name}: контакта нет в кеше, {during}")
             return
         new = _contact_path(source)
         old = _last_path.get(key)
-        old_text = _path_text(old) if key in _last_path else "?"
+        known = key in _last_path
         _last_path[key] = new
+        if known and old == new:
+            change = f"путь не изменился: {_path_text(new)}"
+        else:
+            change = f"{_path_text(old) if known else '?'} → {_path_text(new)}"
         stale = "" if fresh else " (с ноды не прочитан, по кешу)"
-        logger.info(f"🧭 PATH_UPDATE {name}: {old_text} → {_path_text(new)}, {during}{stale}")
+        logger.info(f"🧭 {label} {name}: {change}, {during}{stale}")
 
-    return mc.subscribe(EventType.PATH_UPDATE, on_path_update)
+    return [mc.subscribe(EventType.PATH_UPDATE, on_path_update),
+            mc.subscribe(EventType.ADVERTISEMENT, on_advertisement)]
 
 
 async def _fetch(mc, contact: dict, what: str) -> tuple[dict | list | None, str | None, int | None]:
@@ -576,7 +590,7 @@ async def telemetry_scheduler(mc, config: dict) -> None:
     global _polling_now
     cfg = config["telemetry"]
     db = open_db(cfg["db_path"])
-    path_subscription = watch_path_updates(mc)
+    path_subscriptions = watch_path_updates(mc)
     try:
         applied: tuple | None = None
         nodes: list[dict] = []
@@ -618,5 +632,6 @@ async def telemetry_scheduler(mc, config: dict) -> None:
             due[node["id"]] = (last_end + interval * random.uniform(1 - _JITTER, 1 + _JITTER)
                                if interval > 0 else _NEVER)
     finally:
-        mc.unsubscribe(path_subscription)
+        for subscription in path_subscriptions:
+            mc.unsubscribe(subscription)
         db.close()
