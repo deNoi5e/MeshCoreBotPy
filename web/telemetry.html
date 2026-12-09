@@ -293,6 +293,8 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       document.querySelectorAll('#rangeSeg button').forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-r') === r); });
     }
   })();
+  /* выбранная нода — по id (индекс в списке плавает при добавлении/удалении нод); после F5 остаётся та же */
+  var selId = lsGet('tele.selected');
   var COLS = [
     { key: 'name', label: 'Нода' }, { key: 'status', label: 'Состояние' }, { key: 'batt_v', label: 'Батарея, 7 д' },
     { key: 'temp_c', label: 'Темп.', r: 1 }, { key: 'noise_floor', label: 'Шум', r: 1 }, { key: 'uptime_s', label: 'Аптайм', r: 1 },
@@ -586,6 +588,10 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
       note.hidden = false;
       note.textContent = 'Данных пока нет. Бот создаёт базу при запуске и опрашивает ноды из списка (кнопка «Настройки опроса» или TELEMETRY_NODES); первые значения появятся через минуту-две после старта.';
     } else { note.hidden = true; }
+    if (selId != null) {
+      var si = D.nodes.findIndex(function (n) { return n.id === selId; });
+      if (si >= 0) selected = si;
+    }
     if (selected >= D.nodes.length) selected = 0;
     $('sub').textContent = 'Омск, UTC+' + TZ + ' · данные на ' + dhm(NOW) + ' · ' + (INTERVAL ? 'опрос раз в ' + intervalText() : 'опрос выключен');
     $('foot').textContent = BUCKET ? 'Ряды за ' + RLABEL[range] + ' укрупнены: точка — среднее за ' + BUCKET / 3600 + ' ч, полоса — мин и макс. Время по Омску (UTC+' + TZ + ').' : 'Время по Омску (UTC+' + TZ + '). Цвет ноды одинаков во всех графиках.';
@@ -625,7 +631,9 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
     } else if (t.hasAttribute('data-sort')) {
       clickSort(t.getAttribute('data-sort'));
     } else if (t.hasAttribute('data-i')) {
-      selected = +t.getAttribute('data-i'); renderTable(); renderDetail();
+      selected = +t.getAttribute('data-i');
+      selId = D.nodes[selected].id; lsSet('tele.selected', selId);
+      renderTable(); renderDetail();
     }
   });
 
