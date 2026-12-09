@@ -152,20 +152,100 @@ def _ensure_metric(db: sqlite3.Connection, key: str, source: str) -> None:
                (key, key, "", "gauge", source))
 
 
+def _is_self(mc, name: str) -> bool:
+    """Имя в списке — это сама нода бота (подключённая к боту по USB/TCP)."""
+    own = (getattr(mc, "self_info", None) or {}).get("name")
+    return bool(own) and own == name
+
+
+async def _poll_self_readings(mc) -> tuple[dict[str, float], str | None]:
+    """Показания собственной ноды бота: локальные команды (радиоэфир не нужен).
+
+    Возвращает ({метрика: значение}, причина, если не получили ничего). Имена метрик —
+    те же, что у статуса удалённых нод; `batt_v` — из телеметрии (датчик), напряжение из
+    статистики (мВ) — запасное `batt_v_status`.
+    """
+    readings: dict[str, float] = {}
+    problems: list[str] = []
+
+    async def ask(label: str, call, mapping: dict[str, str]) -> None:
+        try:
+            event = await call()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            problems.append(f"{label}: {e!r}")
+            return
+        if event is None or event.type == EventType.ERROR:
+            problems.append(f"{label}: {None if event is None else event.payload}")
+            return
+        for src, dst in mapping.items():
+            value = event.payload.get(src)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                readings[dst] = float(value)
+
+    # Статистику ноды запрашиваем теми же командами, что показывает приложение (CMD_GET_STATS).
+    await ask("статистика ядра", mc.commands.get_stats_core,
+              {"battery_mv": "batt_mv", "uptime_secs": "uptime_s", "queue_len": "tx_queue_len"})
+    await ask("статистика радио", mc.commands.get_stats_radio,
+              {"noise_floor": "noise_floor", "last_rssi": "last_rssi", "last_snr": "last_snr",
+               "tx_air_secs": "airtime_s", "rx_air_secs": "rx_airtime_s"})
+    await ask("статистика пакетов", mc.commands.get_stats_packets,
+              {"recv": "nb_recv", "sent": "nb_sent", "flood_tx": "sent_flood", "direct_tx": "sent_direct",
+               "flood_rx": "recv_flood", "direct_rx": "recv_direct", "recv_errors": "recv_errors"})
+    if "batt_mv" in readings:
+        readings["batt_v_status"] = readings.pop("batt_mv") / 1000.0
+
+    try:
+        event = await mc.commands.get_self_telemetry()
+        if event is not None and event.type != EventType.ERROR:
+            readings.update(_lpp_readings(event.payload.get("lpp")))
+        else:
+            problems.append(f"телеметрия: {None if event is None else event.payload}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        problems.append(f"телеметрия: {e!r}")
+
+    if readings:
+        return readings, None
+    return {}, "; ".join(problems) or "пустой ответ"
+
+
+async def _poll_self(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
+    """Опрос собственной ноды бота: без эфира, без повторов и без пути."""
+    readings, error = await _poll_self_readings(mc)
+    ts = int(time.time())
+    if not readings:
+        logger.warning(f"📡 Телеметрия {node['name']} (нода бота): нет данных — {error}")
+        store_poll(db, node, ts, None, None, 1, None, None, error, cfg["low_battery_v"])
+        return False
+    store_poll(db, node, ts, readings, None, 1, None, None, None, cfg["low_battery_v"])
+    logger.info(f"📡 Телеметрия {node['name']} (нода бота): {len(readings)} показаний, "
+                f"{readings.get('batt_v', readings.get('batt_v_status', float('nan'))):.2f} В")
+    return True
+
+
 def sync_nodes(db: sqlite3.Connection, mc, names: list[str]) -> list[dict]:
     """Приводит таблицу `node` в соответствие с `TELEMETRY_NODES`.
 
     Нода ищется в контактах бота по имени; ключ запоминается, чтобы переименование
-    не разрывало историю. Нет в контактах — строка всё равно заводится (опрос
+    не разрывало историю. Имя самой ноды бота (`mc.self_info["name"]`) допустимо:
+    она опрашивается локально, а не по радио. Нет в контактах — строка всё равно заводится (опрос
     такой ноды закончится ошибкой «нет в контактах»). Убранные из env выключаются,
     история остаётся.
     """
     now = int(time.time())
     result = []
     for name in names:
-        contact = mc.get_contact_by_name(name)
-        pubkey = contact["public_key"] if contact else None
-        role = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}.get(contact.get("type")) if contact else None
+        if _is_self(mc, name):
+            # Нода самого бота в своих контактах не числится: ключ и тип берём из SELF_INFO.
+            pubkey = mc.self_info.get("public_key")
+            role = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}.get(mc.self_info.get("adv_type")) or "companion"
+        else:
+            contact = mc.get_contact_by_name(name)
+            pubkey = contact["public_key"] if contact else None
+            role = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}.get(contact.get("type")) if contact else None
         row = db.execute("SELECT id FROM node WHERE name = ?", (name,)).fetchone()
         if row is None and pubkey:
             # Переименованная нода: тот же ключ — та же строка.
@@ -454,6 +534,8 @@ async def _fetch(mc, contact: dict, what: str) -> tuple[dict | list | None, str 
 
 async def poll_node(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
     """Опрашивает одну ноду с повторами. True — хоть что-то ответило."""
+    if _is_self(mc, node["name"]):
+        return await _poll_self(mc, db, node, cfg)
     contact = mc.get_contact_by_name(node["name"])
     if contact is None:
         logger.warning(f"📡 Телеметрия {node['name']}: нет в контактах бота — пропускаю")
