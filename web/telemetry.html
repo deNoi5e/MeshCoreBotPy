@@ -507,6 +507,7 @@ dialog textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
   /* ---------- выбранная нода ---------- */
   var CHARTS = ['batt_v', 'temp_c', 'noise_floor', 'rx_pph'];
   function pathStr(n) {
+    if (n.path === 'self') return 'это сама нода бота, радиомаршрута нет';
     if (n.hops == null) return 'пути нет, flood';
     if (!n.hops || !n.path) return 'прямая связь';
     var size = n.path.length / n.hops, parts = [], i;

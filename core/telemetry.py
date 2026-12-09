@@ -56,6 +56,9 @@ _last_path: dict[str, tuple[int | None, str | None]] = {}
 # Нода, которую опрашивают прямо сейчас (None — опроса нет): по логу видно, пришёл ли PATH_UPDATE
 # во время опроса или сам по себе (чужой трафик, приложение на той же ноде).
 _polling_now: str | None = None
+# Вместо пути в `poll.path_hex` у опроса собственной ноды бота: веб-страница по нему пишет «это сама нода бота»
+# (радиомаршрута у неё нет, а «пути нет, flood» вводил бы в заблуждение).
+_SELF_PATH_MARK = "self"
 # Тип контакта companion в протоколе MeshCore (у репитера 2, у room server 3, у сенсора 4).
 _COMPANION_TYPE = 1
 # Сколько подряд неудачных опросов считается «нода пропала».
@@ -218,9 +221,9 @@ async def _poll_self(mc, db: sqlite3.Connection, node: dict, cfg: dict) -> bool:
     ts = int(time.time())
     if not readings:
         logger.warning(f"📡 Телеметрия {node['name']} (нода бота): нет данных — {error}")
-        store_poll(db, node, ts, None, None, 1, None, None, error, cfg["low_battery_v"])
+        store_poll(db, node, ts, None, None, 1, None, _SELF_PATH_MARK, error, cfg["low_battery_v"])
         return False
-    store_poll(db, node, ts, readings, None, 1, None, None, None, cfg["low_battery_v"])
+    store_poll(db, node, ts, readings, None, 1, None, _SELF_PATH_MARK, None, cfg["low_battery_v"])
     logger.info(f"📡 Телеметрия {node['name']} (нода бота): {len(readings)} показаний, "
                 f"{readings.get('batt_v', readings.get('batt_v_status', float('nan'))):.2f} В")
     return True
