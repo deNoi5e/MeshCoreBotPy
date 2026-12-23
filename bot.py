@@ -749,6 +749,17 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
         # Ответы уходят в эфир по одному: сообщения обрабатываются параллельными
         # задачами, и без замка части ответов разных людей шли бы вперемешку без паузы.
         send_lock = asyncio.Lock()
+
+        # Метка времени личного сообщения (`timestamp` в SEND_TXT_MSG) для каждого адресата
+        # строго возрастает. Библиотека берёт целые секунды, и пустой ACK с мгновенным ответом
+        # («так») уходили в одну секунду: получатель считает сообщение с не большей меткой, чем
+        # у предыдущего, повтором и не показывает его.
+        last_dm_timestamp: dict[str, int] = {}
+
+        def next_dm_timestamp(dest: str) -> int:
+            ts = max(int(time.time()), last_dm_timestamp.get(dest, 0) + 1)
+            last_dm_timestamp[dest] = ts
+            return ts
         # Только текстовые сообщения: иначе подбор по времени подхватывает путь
         # чужого (или собственного, услышанного эхом) ADVERT/ACK/PATH.
         PAYLOAD_TXT_MSG = 2
@@ -876,7 +887,8 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
 
             if not is_channel and not blacklisted:
                 try:
-                    await mc.commands.send_msg(source_key, "")
+                    await mc.commands.send_msg(source_key, "",
+                                               timestamp=next_dm_timestamp(source_key))
                     logger.info("   ✅ Подтверждение отправлено")
                 except Exception as e:
                     logger.error(f"   ⚠️  Ошибка отправки ACK: {e}")
@@ -908,10 +920,14 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
                             logger.info(f"   📤 Отправляю ответ... {response}")
                             if is_channel:
                                 channel_idx = payload.get('channel_idx', 0)
-                                await mc.commands.send_chan_msg(channel_idx, response)
+                                sent = await mc.commands.send_chan_msg(channel_idx, response)
                             else:
-                                await mc.commands.send_msg(dest_key, response)
-                            logger.info("   ✨ Ответ успешно отправлен!")
+                                sent = await mc.commands.send_msg(dest_key, response,
+                                                                  timestamp=next_dm_timestamp(dest_key))
+                            if sent is not None and sent.type == events.EventType.ERROR:
+                                logger.error(f"   ❌ Нода отклонила ответ: {sent.payload}")
+                            else:
+                                logger.info("   ✨ Ответ успешно отправлен!")
                         except Exception as e:
                             logger.error(f"   ❌ Ошибка отправки ответа: {e}")
                         # Пауза не блокирует цикл событий, но держит замок — следующий
