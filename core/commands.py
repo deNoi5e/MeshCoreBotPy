@@ -462,8 +462,43 @@ PHRASES: dict[str, str] = {
 }
 
 
+# Реакции на слово «так» (сообщение целиком — «так», «Так!», «так?..»). Случайная.
+# Саму «так» в списке не держать: ответ другого бота зациклил бы переписку.
+TAK_REPLIES = [
+    "как?",
+    "хренак?",
+    "а как не так?",
+    "так-так-так...",
+    "ну так и?",
+    "так что?",
+    "чо так?",
+    "так точно!",
+    "так-с?",
+    "почему так?",
+    "какого хрена так?",
+    "так, блин, дальше что?",
+    "ну и хули так?",
+    "так, сука, а смысл?",
+    "чё за так?",
+    "ёпта, так что дальше?",
+    "хренасе так",
+    "так тебе и надо",
+]
+
+# «так» в русской раскладке и то же, набранное в английской (т=n, а=f, к=r)
+_TAK_WORDS = {"так", "nfr"}
+_TAK_STRIP = " \t.,!?…;:-"
+
+
+def is_tak(text: str) -> bool:
+    """Сообщение — слово «так» (любой регистр, любая раскладка, знаки по краям не мешают)."""
+    return text.lower().strip(_TAK_STRIP) in _TAK_WORDS
+
+
 def is_command(text: str) -> bool:
     """Бот распознает текст как команду или фразу (то есть собирается отвечать)."""
+    if is_tak(text):
+        return True
     if " ".join(text.lower().split()) in PHRASES:
         return True
     parts = text.split(None, 1)
@@ -473,6 +508,8 @@ def is_command(text: str) -> bool:
 async def dispatch(text: str, *, hops: int, route_data: dict | None,
                    weather_api_key: str, config: dict, mc: Any,
                    sender_key: str = "", sender_name: str = "") -> str | None:
+    if is_tak(text):
+        return random.choice(TAK_REPLIES)
     phrase_reply = PHRASES.get(" ".join(text.lower().split()))
     if phrase_reply is not None:
         return phrase_reply

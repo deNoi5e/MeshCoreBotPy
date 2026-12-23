@@ -16,7 +16,7 @@ from meshcore import MeshCore, SerialConnection, TCPConnection, events
 
 from core.botver import BOT_VERSION, deployed_at
 from core.blacklist import BLACKLIST_REPLY, WatchedBlacklist, is_blacklisted
-from core.commands import dispatch, is_command, is_unaddressed
+from core.commands import dispatch, is_command, is_tak, is_unaddressed
 from core.echo import send_until_heard, track_own_sends
 from core.contacts import (
     contacts_cleanup_scheduler,
@@ -342,6 +342,23 @@ def _telemetry_settings() -> dict:
     }
 
 
+def _tak_only_channels() -> set[int]:
+    """`TAK_ONLY_CHANNELS` — индексы каналов через запятую, где бот реагирует только на «так»
+    (остальные команды там игнорируются). Нечисловые значения пропускаются с предупреждением."""
+    result: set[int] = set()
+    for part in os.environ.get("TAK_ONLY_CHANNELS", "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            result.add(int(part))
+        except ValueError:
+            logger.warning(f"⚠️  TAK_ONLY_CHANNELS: {part!r} не номер канала, пропускаю")
+    if result:
+        logger.info(f"💬 Каналы только для «так»: {sorted(result)}")
+    return result
+
+
 class DeviceDisconnected(Exception):
     """Связь с устройством по COM-порту потеряна посреди работы бота."""
 
@@ -419,6 +436,8 @@ def load_settings():
         # Перечитывается из .env при его изменении, без перезапуска бота.
         "blacklist": WatchedBlacklist(Path(__file__).resolve().parent / ".env",
                                       os.environ.get("BLACKLIST_NODES", "")),
+        # Каналы, где бот реагирует только на слово «так», остальные команды игнорирует.
+        "tak_only_channels": _tak_only_channels(),
         # Канал, куда сообщать о каждом новом контакте на ноде. Не задан — не сообщать.
         "contacts_new_channel_idx": (int(os.environ["CONTACTS_NEW_CHANNEL_IDX"])
                                      if os.environ.get("CONTACTS_NEW_CHANNEL_IDX", "").strip()
@@ -806,6 +825,11 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
             processed_messages.add(msg_id)
 
             logger.info(f"📬 От {source_name}: '{text}'")
+
+            # Канал «только так»: всё, кроме слова «так», игнорируется (и блэклист не проверяется).
+            if is_channel and channel_idx in config.get("tak_only_channels", ()) and not is_tak(text):
+                logger.debug(f"   Канал {channel_idx} — только «так», пропускаю: '{text}'")
+                return
 
             # Блэклист: имя в канале — из текста «Имя: …», в личке — из контакта по ключу.
             # Отказ — только на команды: обычную болтовню бот и так не комментирует.
