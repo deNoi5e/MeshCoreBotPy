@@ -342,21 +342,45 @@ def _telemetry_settings() -> dict:
     }
 
 
-def _tak_only_channels() -> set[int]:
-    """`TAK_ONLY_CHANNELS` — индексы каналов через запятую, где бот реагирует только на «так»
-    (остальные команды там игнорируются). Нечисловые значения пропускаются с предупреждением."""
-    result: set[int] = set()
+def _channel_key(name: str) -> str:
+    """Имя канала для сравнения: без `#` в начале и без учёта регистра (`#Flood` == `flood`)."""
+    return name.strip().lstrip("#").strip().lower()
+
+
+def _tak_only_channels() -> dict:
+    """`TAK_ONLY_CHANNELS` — каналы через запятую, где бот реагирует только на «так»
+    (остальные команды там игнорируются). Элемент — номер (`4`) или имя канала на ноде
+    (`#flood` или `flood`, без учёта регистра). Номера канала по имени узнаются при старте
+    сессии (`resolve_tak_only_channels`). Возвращает `{"idx": set[int], "names": set[str]}`."""
+    idx: set[int] = set()
+    names: set[str] = set()
     for part in os.environ.get("TAK_ONLY_CHANNELS", "").split(","):
         part = part.strip()
         if not part:
             continue
-        try:
-            result.add(int(part))
-        except ValueError:
-            logger.warning(f"⚠️  TAK_ONLY_CHANNELS: {part!r} не номер канала, пропускаю")
-    if result:
-        logger.info(f"💬 Каналы только для «так»: {sorted(result)}")
-    return result
+        if part.isdigit():
+            idx.add(int(part))
+        elif _channel_key(part):
+            names.add(_channel_key(part))
+    if idx or names:
+        logger.info(f"💬 Каналы только для «так»: номера {sorted(idx) or '—'}, имена {sorted(names) or '—'}")
+    return {"idx": idx, "names": names}
+
+
+def resolve_tak_only_channels(config: dict, channel_names: dict[int, str]) -> None:
+    """Собрать итоговый набор номеров каналов «только так»: заданные номера плюс каналы
+    ноды, чьё имя указано в `TAK_ONLY_CHANNELS`. Вызывается в начале каждой сессии."""
+    spec = config["tak_only_spec"]
+    resolved = set(spec["idx"])
+    found: set[str] = set()
+    for channel_idx, name in channel_names.items():
+        if _channel_key(name) in spec["names"]:
+            resolved.add(channel_idx)
+            found.add(_channel_key(name))
+            logger.info(f"💬 Канал «{name}» ({channel_idx}) — только «так»")
+    for missing in sorted(spec["names"] - found):
+        logger.warning(f"⚠️  TAK_ONLY_CHANNELS: канала «{missing}» нет на ноде, пропускаю")
+    config["tak_only_idx"] = resolved
 
 
 class DeviceDisconnected(Exception):
@@ -437,7 +461,9 @@ def load_settings():
         "blacklist": WatchedBlacklist(Path(__file__).resolve().parent / ".env",
                                       os.environ.get("BLACKLIST_NODES", "")),
         # Каналы, где бот реагирует только на слово «так», остальные команды игнорирует.
-        "tak_only_channels": _tak_only_channels(),
+        # Заданное в env (номера и имена) и итоговые номера, собираемые в начале сессии.
+        "tak_only_spec": _tak_only_channels(),
+        "tak_only_idx": set(),
         # Канал, куда сообщать о каждом новом контакте на ноде. Не задан — не сообщать.
         "contacts_new_channel_idx": (int(os.environ["CONTACTS_NEW_CHANNEL_IDX"])
                                      if os.environ.get("CONTACTS_NEW_CHANNEL_IDX", "").strip()
@@ -612,16 +638,19 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
     # маршрута с сообщением) работает только для каналов, чей секрет библиотека
     # уже знает — а узнаёт она его только через ответ на get_channel().
     max_channel_idx = int(os.environ.get("MAX_CHANNEL_IDX", "10"))
+    channel_names: dict[int, str] = {}
     for channel_idx in range(max_channel_idx + 1):
         try:
             event = await mc.commands.get_channel(channel_idx)
             channel_name = event.payload.get("channel_name", "") if event else ""
             if channel_name:
+                channel_names[channel_idx] = channel_name
                 logger.info(f"   ✅ Канал {channel_idx} получен: name='{channel_name}'")
             else:
                 logger.info(f"   Канал {channel_idx} пуст, пропускаю")
         except Exception as e:
             logger.debug(f"   Канал {channel_idx} недоступен: {e}")
+    resolve_tak_only_channels(config, channel_names)
 
     logger.info("=" * 50)
     logger.info(f"🎉 MeshCore Bot v{BOT_VERSION} запущен! "
@@ -827,7 +856,7 @@ async def run_bot(mc: MeshCore, port: str, config: dict,
             logger.info(f"📬 От {source_name}: '{text}'")
 
             # Канал «только так»: всё, кроме слова «так», игнорируется (и блэклист не проверяется).
-            if is_channel and channel_idx in config.get("tak_only_channels", ()) and not is_tak(text):
+            if is_channel and channel_idx in config.get("tak_only_idx", ()) and not is_tak(text):
                 logger.debug(f"   Канал {channel_idx} — только «так», пропускаю: '{text}'")
                 return
 

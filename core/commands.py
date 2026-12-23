@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Coroutine
 
@@ -487,12 +488,13 @@ TAK_REPLIES = [
 
 # «так» в русской раскладке и то же, набранное в английской (т=n, а=f, к=r)
 _TAK_WORDS = {"так", "nfr"}
-_TAK_STRIP = " \t.,!?…;:-"
+# Всё небуквенное (знаки, эмодзи, цифры, пробелы, `_`) по краям срезается
+_TAK_EDGES = re.compile(r"^[\W\d_]+|[\W\d_]+$")
 
 
 def is_tak(text: str) -> bool:
-    """Сообщение — слово «так» (любой регистр, любая раскладка, знаки по краям не мешают)."""
-    return text.lower().strip(_TAK_STRIP) in _TAK_WORDS
+    """Сообщение — слово «так» (любой регистр, любая раскладка, небуквенные символы по краям не мешают)."""
+    return _TAK_EDGES.sub("", text.lower()) in _TAK_WORDS
 
 
 def is_command(text: str) -> bool:
