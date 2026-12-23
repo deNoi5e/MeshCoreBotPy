@@ -56,18 +56,50 @@ def _weather_icon(cond_id: int) -> str:
     return "⛅"
 
 
-async def get_weather(city: str, api_key: str) -> str:
+# Попытки запроса к OpenWeatherMap: сначала напрямую, затем (если задан прокси) через него.
+DIRECT_ATTEMPTS = 2
+PROXY_ATTEMPTS = 2
+DIRECT_TIMEOUT = 5      # прямой путь у части провайдеров глохнет — не ждём долго
+PROXY_TIMEOUT = 10
+RETRY_PAUSE = 1.0
+
+
+async def _fetch_json(url: str, params: dict, proxy: str | None) -> tuple[int, dict | None]:
+    """
+    GET с повторами: DIRECT_ATTEMPTS раз напрямую, затем PROXY_ATTEMPTS раз через proxy
+    (нет прокси — только прямые). Повтор при сетевой ошибке, таймауте и ответе 5xx;
+    остальные коды возвращаются сразу. Возвращает (код, json или None если код не 200).
+    После последней неудачи — исключение или (5xx, None).
+    """
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    routes = [None] * DIRECT_ATTEMPTS + ([proxy] * PROXY_ATTEMPTS if proxy else [])
+    for i, route in enumerate(routes):
+        via = "прямой" if route is None else "прокси"
+        last = i == len(routes) - 1
+        timeout = aiohttp.ClientTimeout(total=DIRECT_TIMEOUT if route is None else PROXY_TIMEOUT)
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, params=params, timeout=timeout, ssl=ssl_ctx, proxy=route) as resp:
+                    if resp.status < 500 or last:
+                        return resp.status, (await resp.json() if resp.status == 200 else None)
+                    reason = f"код {resp.status}"
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if last:
+                raise
+            reason = repr(e) if isinstance(e, asyncio.TimeoutError) else str(e)
+        logger.warning(f"🌤 OpenWeatherMap, попытка {i + 1}/{len(routes)} ({via}): {reason}")
+        await asyncio.sleep(RETRY_PAUSE)
+
+
+async def get_weather(city: str, api_key: str, proxy: str | None = None) -> str:
     url = "https://api.openweathermap.org/data/2.5/weather"
     params = {"q": city, "appid": api_key, "units": "metric", "lang": "ru"}
-    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=10), ssl=ssl_ctx) as resp:
-                if resp.status == 404:
-                    return f"❌ Город «{city}» не найден"
-                if resp.status != 200:
-                    return f"❌ Ошибка сервиса погоды (код {resp.status})"
-                data = await resp.json()
+        status, data = await _fetch_json(url, params, proxy)
+        if status == 404:
+            return f"❌ Город «{city}» не найден"
+        if status != 200:
+            return f"❌ Ошибка сервиса погоды (код {status})"
     except asyncio.TimeoutError:
         return "❌ Сервис погоды не отвечает"
     except Exception as e:
@@ -84,18 +116,15 @@ async def get_weather(city: str, api_key: str) -> str:
     return f"{icon} {data['name']} ({country}): {desc} {temp}°C{feels_str} 💧{humidity}% 💨{wind}м/с"
 
 
-async def get_daily_forecast(city: str, api_key: str) -> str:
+async def get_daily_forecast(city: str, api_key: str, proxy: str | None = None) -> str:
     url = "https://api.openweathermap.org/data/2.5/forecast"
     params = {"q": city, "appid": api_key, "units": "metric", "lang": "ru", "cnt": 8}
-    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=10), ssl=ssl_ctx) as resp:
-                if resp.status == 404:
-                    return f"Город {city} не найден"
-                if resp.status != 200:
-                    return f"Ошибка сервиса погоды (код {resp.status})"
-                data = await resp.json()
+        status, data = await _fetch_json(url, params, proxy)
+        if status == 404:
+            return f"Город {city} не найден"
+        if status != 200:
+            return f"Ошибка сервиса погоды (код {status})"
     except asyncio.TimeoutError:
         return "Сервис погоды не отвечает"
     except Exception as e:
@@ -154,7 +183,7 @@ async def weather_broadcast_scheduler(mc, config: dict) -> None:
             logger.warning("⚠️  weather_broadcast: OPENWEATHERMAP_API_KEY не задан")
             continue
         try:
-            forecast = to_lat(await get_daily_forecast(city, api_key))
+            forecast = to_lat(await get_daily_forecast(city, api_key, config.get("openmeteo", {}).get("proxy")))
             await mc.commands.send_chan_msg(channel_idx, forecast)
             logger.info(f"📤 Погода отправлена в канал {channel_idx}: {forecast}")
         except Exception as e:

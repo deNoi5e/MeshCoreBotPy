@@ -278,7 +278,7 @@ async def _weather(ctx: Context) -> str | None:
     if not ctx.weather_api_key:
         return "❌ API ключ погоды не настроен"
     city = from_lat(ctx.args) if ctx.args else "Omsk"
-    result = await get_weather(city, ctx.weather_api_key)
+    result = await get_weather(city, ctx.weather_api_key, ctx.config.get("openmeteo", {}).get("proxy"))
     logger.info(f"   🌤 Погода для «{city}» получена")
     return result
 
@@ -290,7 +290,8 @@ async def _weathernow(ctx: Context) -> str | None:
     city = wb.get("city", "Omsk")
     channel_idx = wb.get("channel_idx", 2)
     try:
-        forecast = to_lat(await get_daily_forecast(city, ctx.weather_api_key))
+        proxy = ctx.config.get("openmeteo", {}).get("proxy")
+        forecast = to_lat(await get_daily_forecast(city, ctx.weather_api_key, proxy))
         await ctx.mc.commands.send_chan_msg(channel_idx, forecast)
         logger.info(f"   📤 /weathernow: отправлено в канал {channel_idx}: {forecast}")
     except Exception as e:

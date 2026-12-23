@@ -11,6 +11,8 @@
 """
 
 import asyncio
+import logging
+import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -117,13 +119,48 @@ def _proxies(proxy: Optional[str]) -> Optional[dict]:
     return {"http": proxy, "https": proxy} if proxy else None
 
 
+logger = logging.getLogger(__name__)
+
+# Попытки запроса: сначала напрямую, затем (если задан прокси) через него.
+DIRECT_ATTEMPTS = 2
+PROXY_ATTEMPTS = 2
+DIRECT_TIMEOUT = 5      # прямой путь у части провайдеров глохнет — не ждём долго
+RETRY_PAUSE = 1.0
+
+
+def _get_with_fallback(url: str, params: dict, timeout: int, proxy: Optional[str]) -> requests.Response:
+    """
+    GET с повторами: DIRECT_ATTEMPTS раз напрямую, затем PROXY_ATTEMPTS раз через proxy
+    (нет прокси — только прямые). Повтор при сетевой ошибке, таймауте и ответе 5xx;
+    остальные коды (4xx) возвращаются сразу. После последней неудачи — исключение
+    requests или ответ 5xx (его поднимет raise_for_status у вызывающего).
+    Синхронная: вызывать через asyncio.to_thread.
+    """
+    routes = [None] * DIRECT_ATTEMPTS + ([proxy] * PROXY_ATTEMPTS if proxy else [])
+    for i, route in enumerate(routes):
+        via = "прямой" if route is None else "прокси"
+        last = i == len(routes) - 1
+        t = min(timeout, DIRECT_TIMEOUT) if route is None else timeout
+        try:
+            resp = requests.get(url, params=params, timeout=t, proxies=_proxies(route))
+        except requests.RequestException as e:
+            if last:
+                raise
+            logger.warning(f"   🌤 Open-Meteo, попытка {i + 1}/{len(routes)} ({via}): {e}")
+        else:
+            if resp.status_code < 500 or last:
+                return resp
+            logger.warning(f"   🌤 Open-Meteo, попытка {i + 1}/{len(routes)} ({via}): код {resp.status_code}")
+        time.sleep(RETRY_PAUSE)
+
+
 def geocode_city(name: str, timeout: int = 15, proxy: Optional[str] = None) -> Tuple[float, float, str, str]:
     """Находит координаты города по названию через геокодер Open-Meteo."""
-    resp = requests.get(
+    resp = _get_with_fallback(
         GEOCODING_URL,
-        params={"name": name, "count": 1, "language": "ru", "format": "json"},
-        timeout=timeout,
-        proxies=_proxies(proxy),
+        {"name": name, "count": 1, "language": "ru", "format": "json"},
+        timeout,
+        proxy,
     )
     resp.raise_for_status()
     results = resp.json().get("results")
@@ -182,9 +219,7 @@ async def get_weather(
         "timezone": "auto",
     }
 
-    resp = await asyncio.to_thread(
-        requests.get, FORECAST_URL, params=params, timeout=timeout, proxies=_proxies(proxy)
-    )
+    resp = await asyncio.to_thread(_get_with_fallback, FORECAST_URL, params, timeout, proxy)
     resp.raise_for_status()
     cur = resp.json().get("current", {})
 
